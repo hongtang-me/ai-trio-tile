@@ -1,0 +1,11 @@
+.DS_Store
+*.bak*
+*.log
+dist/
+build/
+.build/
+*.zip
+*.dmg
+*.app
+AppIcon.iconset/
+icon_preview.png

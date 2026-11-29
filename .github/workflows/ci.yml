@@ -1,0 +1,22 @@
+name: macOS Build & Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Lint scripts
+        run: |
+          zsh -n build.sh
+          xcrun swiftc -parse scripts/make_icon.swift
+
+      - name: Build universal app, verify code signature, and run unit tests
+        run: ./build.sh --ci

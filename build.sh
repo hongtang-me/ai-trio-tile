@@ -1,8 +1,8 @@
 #!/bin/zsh
-# 构建 AI三等分.app 与 Universal Release 压缩包（macOS 13+，arm64 + x86_64）。
+# 构建 AI三等分.app（完整版四分屏 + 三等分菜单栏 App）与 Universal Release 压缩包（macOS 13+，arm64 + x86_64）。
 # 用法：
-#   ./build.sh                      # 构建 dist/AI三等分.app 和 dist/AITrioTile-v1.0.0-universal.zip 并运行单元测试
-#   ./build.sh --install            # 构建并安装到 ~/Applications（若本机有开发证书则优先固定签名以保留辅助功能授权）
+#   ./build.sh                      # SwiftPM 编译 Universal Release、运行 swift test 与打包 dist/
+#   ./build.sh --install            # 构建、备份旧版并安装到 ~/Applications（优先固定开发证书 + Hardened Runtime 签名）
 #   ./build.sh --ci                 # CI 构建与纯单元测试模式
 #   ./build.sh --update-assets      # 同步更新 assets/preview-icon.png
 #   ./build.sh --sign-identity <ID> # 指定 --install 时的 codesign 签名身份（传 - 强制使用 ad-hoc）
@@ -10,8 +10,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-VERSION="${VERSION:-1.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+VERSION="${VERSION:-2.0.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-2}"
 BUNDLE_ID="io.github.hongtang-me.ai-trio-tile"
 APP_DISPLAY_NAME="AI三等分"
 APP_NAME="${APP_DISPLAY_NAME}.app"
@@ -21,7 +21,9 @@ ZIP_NAME="AITrioTile-v${VERSION}-universal.zip"
 INSTALL=0
 CI_MODE=0
 UPDATE_ASSETS=0
+NO_BACKUP=0
 INSTALL_SIGN_IDENTITY=""
+BACKUP_DIR="${BACKUP_DIR:-$HOME/Downloads/antigravity/备份}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -35,6 +37,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --update-assets)
             UPDATE_ASSETS=1
+            shift
+            ;;
+        --no-backup)
+            NO_BACKUP=1
             shift
             ;;
         --sign-identity)
@@ -66,23 +72,21 @@ APP="$BUILD_DIR/$APP_NAME"
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
 
-echo "[1/5] Compiling Universal Swift binary (arm64 + x86_64)..."
-xcrun swiftc -O \
-    Sources/main.swift \
-    -o "$BUILD_DIR/${EXEC_NAME}-arm64" \
-    -framework AppKit -framework ApplicationServices -framework CoreGraphics \
-    -target arm64-apple-macosx13.0
+echo "[1/6] Running SwiftPM unit tests (swift test)..."
+swift test
 
-xcrun swiftc -O \
-    Sources/main.swift \
-    -o "$BUILD_DIR/${EXEC_NAME}-x86_64" \
-    -framework AppKit -framework ApplicationServices -framework CoreGraphics \
-    -target x86_64-apple-macosx13.0
+echo "[2/6] Compiling Universal Release binary via SwiftPM (arm64 + x86_64)..."
+swift build -c release --arch arm64 --arch x86_64
+BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+BUILT_BIN="$BIN_DIR/$EXEC_NAME"
 
-lipo -create \
-    "$BUILD_DIR/${EXEC_NAME}-arm64" \
-    "$BUILD_DIR/${EXEC_NAME}-x86_64" \
-    -output "$APP/Contents/MacOS/$EXEC_NAME"
+if [[ ! -x "$BUILT_BIN" ]]; then
+    echo "未找到 SwiftPM 编译产物: $BUILT_BIN" >&2
+    exit 1
+fi
+
+cp "$BUILT_BIN" "$APP/Contents/MacOS/$EXEC_NAME"
+chmod +x "$APP/Contents/MacOS/$EXEC_NAME"
 
 ARCHS="$(lipo -archs "$APP/Contents/MacOS/$EXEC_NAME")"
 if [[ "$ARCHS" != *"arm64"* || "$ARCHS" != *"x86_64"* ]]; then
@@ -90,7 +94,7 @@ if [[ "$ARCHS" != *"arm64"* || "$ARCHS" != *"x86_64"* ]]; then
     exit 1
 fi
 
-echo "[2/5] Generating AppIcon.icns..."
+echo "[3/6] Generating AppIcon.icns..."
 xcrun swift scripts/make_icon.swift \
     assets/icon_source.jpg \
     "$BUILD_DIR/AppIcon.iconset" \
@@ -102,7 +106,7 @@ if [[ "$UPDATE_ASSETS" -eq 1 ]]; then
     cp "$BUILD_DIR/preview-icon.png" assets/preview-icon.png
 fi
 
-echo "[3/5] Writing Info.plist..."
+echo "[4/6] Writing Info.plist..."
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -134,18 +138,20 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
 </dict>
 </plist>
 PLIST
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-echo "[4/5] Ad-hoc signing & verifying Release bundle..."
+echo "[5/6] Ad-hoc signing & verifying portable Release bundle..."
 xattr -cr "$APP"
 codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "$APP"
 codesign --verify --deep --strict "$APP"
 
-echo "[5/5] Running unit tests & packaging..."
+echo "[6/6] Running bundled binary self-check & packaging..."
 "$APP/Contents/MacOS/$EXEC_NAME" --unit-test
 
 rm -rf "dist/$APP_NAME" "dist/$ZIP_NAME"
@@ -159,6 +165,23 @@ shasum -a 256 "dist/$ZIP_NAME"
 if [[ "$INSTALL" -eq 1 && "$CI_MODE" -eq 0 ]]; then
     DEST="$HOME/Applications/$APP_NAME"
     mkdir -p "$HOME/Applications"
+
+    # Gracefully terminate any running old instance before replacing bundle
+    if pgrep -x "$EXEC_NAME" >/dev/null 2>&1; then
+        echo "正在优雅停止运行中的旧进程 ($EXEC_NAME)..."
+        pkill -TERM -x "$EXEC_NAME" || true
+        sleep 0.6
+    fi
+
+    # Backup existing installed .app before overwriting
+    if [[ -d "$DEST" && "$NO_BACKUP" -eq 0 ]]; then
+        mkdir -p "$BACKUP_DIR"
+        STAMP="$(date +%Y%m%d-%H%M%S)"
+        BACKUP_PATH="$BACKUP_DIR/${APP_NAME}.bak-${STAMP}-pre-quad-upgrade"
+        echo "备份已有应用到: $BACKUP_PATH"
+        ditto "$DEST" "$BACKUP_PATH"
+    fi
+
     rm -rf "$DEST"
     ditto --norsrc --noextattr "$APP" "$DEST"
 
@@ -168,7 +191,7 @@ if [[ "$INSTALL" -eq 1 && "$CI_MODE" -eq 0 ]]; then
     fi
 
     if [[ -n "$SIGN_ID" && "$SIGN_ID" != "-" ]]; then
-        echo "使用固定开发证书为本机副本签名: $SIGN_ID"
+        echo "使用固定开发证书 + Hardened Runtime 签名本机副本: $SIGN_ID"
         codesign --force --deep --options runtime --sign "$SIGN_ID" --identifier "${BUNDLE_ID}" "$DEST"
         codesign --verify --deep --strict "$DEST"
     else

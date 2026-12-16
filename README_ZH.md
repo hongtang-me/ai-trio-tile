@@ -1,4 +1,4 @@
-# AI三等分 (AI Trio Tile)
+# AI三等分 / AI四分屏 (AI Trio Tile v2.0)
 
 [English](./README.md) | 简体中文
 
@@ -7,7 +7,7 @@
 [![Swift](https://img.shields.io/badge/Swift-零依赖原生应用-F05138?logo=swift&logoColor=white)](#从源码编译)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-一款**零第三方依赖的原生 macOS 窗口平铺小工具**：把图标放进程序坞（Dock），**一键将 Codex、Gemini、Antigravity 三等分并排铺满屏幕**；已是三等分状态时再点一下，自动隐藏 Gemini 并切换为 **Codex + Antigravity 两等分**。原生兼容 **台前调度（Stage Manager）** 与多显示器环境。
+一款**零第三方依赖的原生 macOS 菜单栏四分屏 & 多场景窗口排布工具**（由原「AI三等分」平滑升级而来）：常驻菜单栏，提供**可视化拖拽十字分割比例画布**、**多场景预设管理**、**一键全局快捷键**与**显示器插拔自动归位**；默认开箱内置「**四分屏默认（抖音 / Codex / Antigravity / Orca）**」场景，同时完整保留原有「**AI 三等分**」与「**AI 两等分**」经典预设及台前调度（Stage Manager）兼容能力。
 
 <p align="center">
   <img src="./assets/preview-icon.png" width="144" alt="AI三等分 应用图标" />
@@ -17,100 +17,78 @@
 
 ## 核心功能
 
-- **一键三等分 ↔ 两等分智能切换**：
-  - **首次点击**：自动启动/唤出 **Codex**、**Gemini**、**Antigravity**，按左中右三等分无缝铺满屏幕可见区域。
-  - **三等分状态下再次点击**：自动隐藏 **Gemini**，将 **Codex** 与 **Antigravity** 两等分并排展开。
-- **完整适配台前调度（Stage Manager）**：自动检测系统台前调度开关；若目标应用分散在不同窗口组，自动将窗口移至目标屏幕、避让左侧缩略图条并模拟 `Shift + 点击` 合并到同一当前工作区。
-- **自动启动与状态恢复**：未启动的应用自动打开；已隐藏、最小化或处于原生全屏模式的窗口会自动恢复后再精准排版。
-- **多显示器智能选屏**：优先选择外接桌面大屏（物理对角线 `≥ 24"` 且可见宽度最大者），单屏时直接使用当前屏幕，也可通过 `--display <名称关键词>` 指定目标显示器。
-- **零常驻开销**：以轻量触发型应用（`LSUIElement`）运行，排版完成即退出，不占菜单栏、不常驻后台内存。
+- **可视化 2×2 十字分割画布**：
+  - 菜单栏弹出面板与独立设置窗口均内置交互画布，实时展示各象限绑定的 App 图标、运行状态与目标像素尺寸。
+  - 直接拖拽横向/纵向分割线或中心十字圆钮即可实时调节左右比例（`25%–75%`）与上下比例（`25%–75%`），带 50% 磁吸手感与双击/一键重置 `50%×50%`，同时支持调节窗口间距（Gap）与屏幕外边距（Padding）。
+- **多场景预设管理**：
+  - 默认内置并选中「**四分屏默认**」（左上 抖音 · 右上 Codex · 左下 Antigravity · 右下 Orca），保留「**AI 三等分（经典）**」与「**AI 两等分（经典）**」。
+  - 支持新建、复制、重命名、切换、删除场景预设；每格可从运行中/已安装应用或访达选择绑定（按 **Bundle ID** 精确匹配，辅以路径回退）；每个场景支持绑定特定显示器（按 UUID/名称记忆，拔掉时自动优雅回退主屏）。
+- **稳健的 AXUIElement 窗口定位引擎**：
+  - 精确执行 AppKit（左下原点）到 Accessibility（左上原点）多屏坐标转换，严格基于目标显示器 `visibleFrame` 避开菜单栏与程序坞。
+  - 针对 Electron / Chromium / 现代桌面应用（抖音、Antigravity、Codex、Orca）优化：先移动坐标再设尺寸、支持跨屏搬运、遇到最小尺寸或跨屏约束自动二次修正与短暂重试，并优先选取 `AXStandardWindow` 主窗口不误伤浮窗/设置弹窗。
+  - 支持后台异步拉起未运行应用并轮询等待主窗口就绪后自动落位，不卡顿主线程；完整保留台前调度（Stage Manager）窗口组合并。
+- **全局快捷键与克制自动化**：
+  - 原生 Carbon 全局快捷键（默认 `⌃⌥⌘4`，可自定义及按场景单独绑定，无需「输入监控」权限）。
+  - 支持外接显示器插拔/分辨率变化防抖自动归位（默认开启，仅归位已运行窗口、不意外拉起未打开应用），以及可选的「应用启动自动归位」（默认关闭防误触）。
+  - 支持原生浅色/深色模式、开机自启（`SMAppService`）与实时辅助功能权限检测引导。
 
 ---
 
 ## 系统要求
 
-- **macOS 13 (Ventura)** 及以上版本（Universal 通用二进制，同时支持 **Apple Silicon `arm64`** 与 **Intel `x86_64`**）
-- 目标桌面端应用：
+- **macOS 13 (Ventura)** 及以上版本（Universal 通用二进制，支持 **Apple Silicon `arm64`** 与 **Intel `x86_64`**）
+- 默认「四分屏默认」场景绑定（按 Bundle ID 精确匹配）：
 
-| 位置 | 应用 | Bundle Identifier | 兜底路径 |
+| 象限 | 应用 | Bundle Identifier | 兜底路径 |
 | :--- | :--- | :--- | :--- |
-| 左列 | **Codex** | `com.openai.codex` | `/Applications/ChatGPT.app` |
-| 中列（三等分） | **Gemini** | `com.google.GeminiMacOS` | `/Applications/Gemini.app` |
-| 右列 | **Antigravity** | `com.google.antigravity` | `/Applications/Antigravity.app` |
+| 左上 | **抖音** | `com.bytedance.douyin.desktop` | `/Applications/抖音.app` |
+| 右上 | **Codex** | `com.openai.codex` | `/Applications/ChatGPT.app` |
+| 左下 | **Antigravity** | `com.google.antigravity` | `/Applications/Antigravity.app` |
+| 右下 | **Orca** | `com.stablyai.orca` | `/Applications/Orca.app` |
 
-> 若本机仅安装了其中部分应用，工具会自动跳过缺失项，将剩余可用应用均匀铺满屏幕。
+> 所有格位均可在设置窗口中自由更换为任意已安装的 macOS 应用；经典「AI 三等分」与「AI 两等分」预设可直接在菜单栏一键切换。
 
 ---
 
-## 安装方式
+## 从源码编译与安装
 
-### 方式一：直接下载 Release 安装包（推荐）
-
-1. 前往 [GitHub Releases](https://github.com/hongtang-me/ai-trio-tile/releases) 下载 `AITrioTile-v1.0.0-universal.zip`。
-2. 解压后将 `AI三等分.app` 拖入 `/Applications`（或 `~/Applications`）。
-3. 由于发行包采用**本地临时签名（ad-hoc）**、未经过付费 Apple Developer ID 公证，首次打开时 macOS 可能提示“已损坏”或“无法验证开发者”。请在终端执行一次以下命令移除下载隔离属性：
-
-   ```bash
-   xattr -cr /Applications/AI三等分.app
-   ```
-   > 若放在 `~/Applications`，请将路径改为 `~/Applications/AI三等分.app`。
-
-4. 将 `AI三等分.app` 拖入程序坞（Dock）固定，或通过聚焦搜索（Spotlight）/ Raycast 启动。
-5. 首次运行时按弹窗指引前往 **系统设置 → 隐私与安全性 → 辅助功能**，打开「AI三等分」的开关；授权完成后会自动立即执行排版，以后每次点击直接生效。
-
-### 方式二：从源码编译
-
-仅需系统自带的 Apple Command Line Tools（`xcode-select --install`），无需安装 Xcode 工程或第三方依赖。
+仅需 Apple Command Line Tools（Swift 6+），无需完整 Xcode：
 
 ```bash
-git clone https://github.com/hongtang-me/ai-trio-tile.git
-cd ai-trio-tile
+# 运行单元测试
+swift test
+
+# 编译 Universal Release 并打包到 dist/
+./build.sh
+
+# 编译、备份已有旧版到 ~/Downloads/antigravity/备份/ 并安装到 ~/Applications/AI三等分.app
+# （若本机存在 Apple Development 证书，自动使用固定证书 + --options runtime 签名以持久保留辅助功能权限）
 ./build.sh --install
 ```
 
-脚本会自动编译 Universal（`arm64` + `x86_64`）二进制、生成 `.icns` 图标、校验 `Info.plist` 与签名、运行单元测试并安装到 `~/Applications/AI三等分.app`。若本机钥匙串存在 `Apple Development` 代码签名证书，`--install` 会自动为本机副本使用固定证书签名，避免后续重编译时反复重新授予辅助功能权限。
-
 ---
 
-## 使用说明
+## 命令行模式（兼容快捷指令 / Raycast / 脚本）
 
-| 操作 | 效果 |
-| :--- | :--- |
-| **单击 `AI三等分.app`（Dock / Spotlight）** | 自动切换 **三等分**（Codex + Gemini + Antigravity）与 **两等分**（Codex + Antigravity，隐藏 Gemini） |
-
-### 命令行参数（可配合快捷指令 / Raycast / 脚本使用）
+无参数启动将运行常驻菜单栏 App；传入以下参数则以一次性 CLI 模式执行并退出：
 
 ```bash
-# 强制三等分排列
-/Applications/AI三等分.app/Contents/MacOS/AITrioTile --3
+# 立即排布默认四分屏
+~/Applications/AI三等分.app/Contents/MacOS/AITrioTile --4 --verbose
 
-# 强制两等分排列（并隐藏 Gemini）
-/Applications/AI三等分.app/Contents/MacOS/AITrioTile --2
+# 兼容原三等分 / 两等分
+~/Applications/AI三等分.app/Contents/MacOS/AITrioTile --3
+~/Applications/AI三等分.app/Contents/MacOS/AITrioTile --2
 
-# 按名称关键词指定目标显示器
-/Applications/AI三等分.app/Contents/MacOS/AITrioTile --display "Studio Display"
+# 按名称执行任意保存的场景或指定显示器
+~/Applications/AI三等分.app/Contents/MacOS/AITrioTile --preset "四分屏默认" --display "27G7S-PRO+"
 
-# 输出调试日志与最终窗口坐标尺寸
-/Applications/AI三等分.app/Contents/MacOS/AITrioTile --verbose
+# 只读诊断当前权限、显示器与四个目标窗口状态（不移动窗口）
+~/Applications/AI三等分.app/Contents/MacOS/AITrioTile --status
 
-# 运行内置单元测试（无需辅助功能权限）
-/Applications/AI三等分.app/Contents/MacOS/AITrioTile --unit-test
+# 内置几何与配置自检
+~/Applications/AI三等分.app/Contents/MacOS/AITrioTile --unit-test
 ```
-
----
-
-## 权限与隐私说明
-
-- **为何需要「辅助功能」权限**：macOS 仅允许经用户明确授权的应用通过 Accessibility API（`AXUIElement`）调整其他应用窗口位置与大小，以及在台前调度模式下模拟 `Shift + 点击` 合并窗口组。
-- **隐私与网络**：纯本地原生 Swift 应用，仅调用苹果系统框架（`AppKit`、`ApplicationServices`、`CoreGraphics`），零网络请求、零统计上报、不读取任何聊天内容或用户文件。
-- **商标声明**：本项目为独立开源效率工具，与 OpenAI、Google 无官方隶属或背书关系；涉及的品牌名称与图标元素归各自商标所有者所有。
-
----
-
-## 卸载方式
-
-1. 将 `AI三等分.app` 从 `/Applications`（或 `~/Applications`）与程序坞中移除。
-2. 如需彻底撤销权限，可在 **系统设置 → 隐私与安全性 → 辅助功能** 中删除「AI三等分」条目。
 
 ---
 

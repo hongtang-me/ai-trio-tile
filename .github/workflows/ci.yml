@@ -18,5 +18,5 @@ jobs:
           zsh -n build.sh
           xcrun swiftc -parse scripts/make_icon.swift
 
-      - name: Build universal app, verify code signature, and run unit tests
+      - name: Build universal app, verify code signature, and run SwiftPM unit tests
         run: ./build.sh --ci

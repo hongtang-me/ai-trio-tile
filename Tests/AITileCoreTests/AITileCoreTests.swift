@@ -1,0 +1,382 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import AITileCore
+
+@Suite("2x2 Cross-Split & Column Geometry")
+struct GeometryEngineTests {
+    @Test("2560x1440 balanced 50x50 produces exact 1280x720 quadrants")
+    func balancedFull2560x1440() {
+        let container = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let rects = GeometryEngine.computeQuadRects(in: container, split: .balanced)
+
+        #expect(rects[.topLeft] == CGRect(x: 0, y: 0, width: 1280, height: 720))
+        #expect(rects[.topRight] == CGRect(x: 1280, y: 0, width: 1280, height: 720))
+        #expect(rects[.bottomLeft] == CGRect(x: 0, y: 720, width: 1280, height: 720))
+        #expect(rects[.bottomRight] == CGRect(x: 1280, y: 720, width: 1280, height: 720))
+    }
+
+    @Test("Real 27G7S-PRO+ visible frame (2560x1359 at y=30) has zero drift and exact coverage")
+    func oddHeightVisibleFrameZeroDrift() {
+        let container = CGRect(x: 0, y: 30, width: 2560, height: 1359)
+        let rects = GeometryEngine.computeQuadRects(in: container, split: .balanced)
+
+        let tl = try! #require(rects[.topLeft])
+        let tr = try! #require(rects[.topRight])
+        let bl = try! #require(rects[.bottomLeft])
+        let br = try! #require(rects[.bottomRight])
+
+        #expect(tl == CGRect(x: 0, y: 30, width: 1280, height: 680))
+        #expect(tr == CGRect(x: 1280, y: 30, width: 1280, height: 680))
+        #expect(bl == CGRect(x: 0, y: 710, width: 1280, height: 679))
+        #expect(br == CGRect(x: 1280, y: 710, width: 1280, height: 679))
+        #expect(tr.maxX == container.maxX)
+        #expect(br.maxY == container.maxY)
+        #expect(!tl.intersects(tr))
+        #expect(!tl.intersects(bl))
+        #expect(!tr.intersects(br))
+        #expect(!bl.intersects(br))
+    }
+
+    @Test("Asymmetric cross ratios with gap and outer padding align to exact edges")
+    func asymmetricWithGapAndPadding() {
+        let container = CGRect(x: 100, y: 40, width: 2560, height: 1440)
+        let split = SplitConfiguration(
+            horizontalRatio: 0.4,
+            verticalRatio: 0.6,
+            gap: 12,
+            outerPadding: 16
+        )
+        let rects = GeometryEngine.computeQuadRects(in: container, split: split)
+
+        let tl = try! #require(rects[.topLeft])
+        let tr = try! #require(rects[.topRight])
+        let bl = try! #require(rects[.bottomLeft])
+        let br = try! #require(rects[.bottomRight])
+
+        // Outer margins
+        #expect(tl.minX == container.minX + 16)
+        #expect(tl.minY == container.minY + 16)
+        #expect(tr.maxX == container.maxX - 16)
+        #expect(br.maxY == container.maxY - 16)
+
+        // Exact gaps
+        #expect(tr.minX - tl.maxX == 12)
+        #expect(br.minX - bl.maxX == 12)
+        #expect(bl.minY - tl.maxY == 12)
+        #expect(br.minY - tr.maxY == 12)
+
+        // Exact dimensions (inner 2528x1408, avail 2516x1396)
+        #expect(tl.width == 1006 && tr.width == 1510)
+        #expect(tl.height == 838 && bl.height == 558)
+    }
+
+    @Test("Out-of-range ratios and oversized padding/gap clamp safely within container")
+    func boundaryClamping() {
+        let splitLow = SplitConfiguration(horizontalRatio: 0.05, verticalRatio: -2.0, gap: -10, outerPadding: -5)
+        #expect(splitLow.horizontalRatio == 0.25)
+        #expect(splitLow.verticalRatio == 0.25)
+        #expect(splitLow.gap == 0.0)
+        #expect(splitLow.outerPadding == 0.0)
+
+        let splitHigh = SplitConfiguration(horizontalRatio: 0.99, verticalRatio: .nan, gap: 999, outerPadding: 999)
+        #expect(splitHigh.horizontalRatio == 0.75)
+        #expect(splitHigh.verticalRatio == 0.5)
+        #expect(splitHigh.gap == 48.0)
+        #expect(splitHigh.outerPadding == 48.0)
+
+        // Tiny container where padding=48, gap=48 would overflow if unclamped
+        let tiny = CGRect(x: 10, y: 20, width: 60, height: 50)
+        let rects = GeometryEngine.computeQuadRects(in: tiny, split: splitHigh)
+        for rect in rects.values {
+            #expect(rect.width >= 0 && rect.height >= 0)
+            #expect(rect.minX >= tiny.minX && rect.maxX <= tiny.maxX)
+            #expect(rect.minY >= tiny.minY && rect.maxY <= tiny.maxY)
+        }
+    }
+
+    @Test("3-column and 2-column layouts match v1 remainder distribution and support gap/padding")
+    func columnLayouts() {
+        let even = GeometryEngine.computeColumnRects(count: 3, in: CGRect(x: 0, y: 25, width: 1920, height: 1055))
+        #expect(even.count == 3)
+        #expect(even[0] == CGRect(x: 0, y: 25, width: 640, height: 1055))
+        #expect(even[1] == CGRect(x: 640, y: 25, width: 640, height: 1055))
+        #expect(even[2] == CGRect(x: 1280, y: 25, width: 640, height: 1055))
+
+        let rem = GeometryEngine.computeColumnRects(count: 3, in: CGRect(x: 1512, y: 38, width: 2560, height: 1402))
+        #expect(rem[0].width == 853 && rem[1].width == 854 && rem[2].width == 853)
+        #expect(rem[0].minX == 1512 && rem[2].maxX == 1512 + 2560)
+
+        let gapped = GeometryEngine.computeColumnRects(
+            count: 2,
+            in: CGRect(x: -1920, y: 0, width: 1920, height: 1080),
+            gap: 10,
+            outerPadding: 20
+        )
+        #expect(gapped.count == 2)
+        #expect(gapped[0].minX == -1900)
+        #expect(gapped[1].minX - gapped[0].maxX == 10)
+        #expect(gapped[1].maxX == -20)
+        #expect(gapped[0].height == 1040)
+    }
+
+    @Test("Min-size clamped window origin nudges back inside screen bounds")
+    func clampedOriginHelper() {
+        let screen = CGRect(x: 0, y: 30, width: 2560, height: 1359)
+        // Right-column window requested at x=1920 width=640, but app forced min width 900 -> overflows 2560
+        let nudged = GeometryEngine.clampedOriginInsideScreen(
+            actualSize: CGSize(width: 900, height: 700),
+            targetOrigin: CGPoint(x: 1920, y: 710),
+            screenRect: screen
+        )
+        #expect(nudged.x == 1660) // 2560 - 900
+        #expect(nudged.y == 689)  // 30 + 1359 - 700
+    }
+}
+
+@Suite("Multi-Display Coordinate Conversion & Display Resolution")
+struct DisplayAndCoordinateTests {
+    @Test("AppKit <-> AX coordinate conversion across multi-monitor arrangements")
+    func appKitToAXMultiDisplay() {
+        // Real host geometry: Primary 27G7S-PRO+ (0,0,2560,1440), visible (0,51,2560,1359)
+        let primaryMaxY: CGFloat = 1440
+        let externalVisible = CGRect(x: 0, y: 51, width: 2560, height: 1359)
+        let externalAX = GeometryEngine.appKitToAX(rect: externalVisible, primaryScreenMaxY: primaryMaxY)
+        #expect(externalAX == CGRect(x: 0, y: 30, width: 2560, height: 1359))
+        #expect(GeometryEngine.axToAppKit(rect: externalAX, primaryScreenMaxY: primaryMaxY) == externalVisible)
+
+        // Built-in Retina to the right: frame=(2560,458,1512,982), visible=(2560,458,1512,950)
+        let retinaVisible = CGRect(x: 2560, y: 458, width: 1512, height: 950)
+        let retinaAX = GeometryEngine.appKitToAX(rect: retinaVisible, primaryScreenMaxY: primaryMaxY)
+        #expect(retinaAX == CGRect(x: 2560, y: 32, width: 1512, height: 950))
+        #expect(GeometryEngine.axToAppKit(rect: retinaAX, primaryScreenMaxY: primaryMaxY) == retinaVisible)
+
+        // Monitor stacked ABOVE primary: AppKit y = 1440..2495 -> AX y = -1055..0
+        let aboveVisible = CGRect(x: 0, y: 1440, width: 1920, height: 1055)
+        let aboveAX = GeometryEngine.appKitToAX(rect: aboveVisible, primaryScreenMaxY: primaryMaxY)
+        #expect(aboveAX == CGRect(x: 0, y: -1055, width: 1920, height: 1055))
+
+        // Monitor to the LEFT of primary (negative X)
+        let leftVisible = CGRect(x: -1920, y: 40, width: 1920, height: 1015)
+        let leftAX = GeometryEngine.appKitToAX(rect: leftVisible, primaryScreenMaxY: primaryMaxY)
+        #expect(leftAX == CGRect(x: -1920, y: 385, width: 1920, height: 1015))
+    }
+
+    @Test("DisplayResolver matches UUID, name, autoExternal, CLI override, and falls back to primary when unplugged")
+    func displayResolution() {
+        let external = ScreenDescriptor(
+            displayID: 2,
+            uuid: "614434BF-1076-489F-B4F4-47CAFBE4B744",
+            name: "27G7S-PRO+",
+            diagonalInches: 27.1,
+            frameAppKit: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            visibleFrameAppKit: CGRect(x: 0, y: 51, width: 2560, height: 1359),
+            isPrimary: true
+        )
+        let builtIn = ScreenDescriptor(
+            displayID: 1,
+            uuid: "37D8832A-2D66-02CA-B9F7-8F30A301B230",
+            name: "Built-in Retina Display",
+            diagonalInches: 14.1,
+            frameAppKit: CGRect(x: 2560, y: 458, width: 1512, height: 982),
+            visibleFrameAppKit: CGRect(x: 2560, y: 458, width: 1512, height: 950),
+            isPrimary: false
+        )
+
+        // autoExternal selects 27" monitor even if built-in is listed first
+        let autoRes = DisplayResolver.resolve(screens: [builtIn, external], preference: .autoExternal)
+        #expect(autoRes?.screen.name == "27G7S-PRO+")
+        #expect(autoRes?.axVisibleRect == CGRect(x: 0, y: 30, width: 2560, height: 1359))
+        #expect(autoRes?.fellBackToPrimary == false)
+
+        // Specific by UUID matches even if display name changed
+        let uuidPref = DisplayPreference.specific(uuid: external.uuid, name: "Old Renamed Monitor")
+        let uuidRes = DisplayResolver.resolve(screens: [builtIn, external], preference: uuidPref)
+        #expect(uuidRes?.screen.displayID == external.displayID)
+        #expect(uuidRes?.fellBackToPrimary == false)
+
+        // Specific monitor unplugged -> graceful fallback to primary (now built-in is primary)
+        let builtInOnly = ScreenDescriptor(
+            displayID: 1,
+            uuid: builtIn.uuid,
+            name: builtIn.name,
+            diagonalInches: builtIn.diagonalInches,
+            frameAppKit: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrameAppKit: CGRect(x: 0, y: 0, width: 1512, height: 950),
+            isPrimary: true
+        )
+        let unpluggedRes = DisplayResolver.resolve(screens: [builtInOnly], preference: uuidPref)
+        #expect(unpluggedRes?.screen.name == "Built-in Retina Display")
+        #expect(unpluggedRes?.fellBackToPrimary == true)
+        #expect(unpluggedRes?.axVisibleRect == CGRect(x: 0, y: 32, width: 1512, height: 950))
+
+        // CLI --display override takes priority
+        let cliRes = DisplayResolver.resolve(
+            screens: [external, builtIn],
+            preference: .autoExternal,
+            cliDisplayQuery: "retina"
+        )
+        #expect(cliRes?.screen.name == "Built-in Retina Display")
+        #expect(cliRes?.axVisibleRect == CGRect(x: 2560, y: 32, width: 1512, height: 950))
+    }
+
+    @Test("Display topology signature changes on screen plug/unplug")
+    func topologySignature() {
+        let s1 = ScreenDescriptor(
+            displayID: 1, uuid: "U1", name: "Built-in",
+            diagonalInches: 14.1,
+            frameAppKit: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrameAppKit: CGRect(x: 0, y: 0, width: 1512, height: 950),
+            isPrimary: true
+        )
+        let s2 = ScreenDescriptor(
+            displayID: 2, uuid: "U2", name: "27G7S-PRO+",
+            diagonalInches: 27.1,
+            frameAppKit: CGRect(x: 1512, y: 0, width: 2560, height: 1440),
+            visibleFrameAppKit: CGRect(x: 1512, y: 51, width: 2560, height: 1359),
+            isPrimary: false
+        )
+        #expect(DisplayResolver.topologySignature(for: [s1, s2]) == DisplayResolver.topologySignature(for: [s2, s1]))
+        #expect(DisplayResolver.topologySignature(for: [s1]) != DisplayResolver.topologySignature(for: [s1, s2]))
+    }
+}
+
+@Suite("Preset Config Codec, Defaults & Legacy Migration")
+struct PresetStoreAndMigrationTests {
+    @Test("Default config selects Quad preset with exact 4 default quadrant bundle IDs and preserves Trio/Duo")
+    func defaultPresetsVerification() {
+        let cfg = AppConfig.defaultConfig
+        #expect(cfg.activePreset.id == TilePreset.defaultQuadID)
+        #expect(cfg.activePreset.layoutMode == .quad2x2)
+        #expect(cfg.activePreset.app(for: .topLeft)?.bundleID == "com.bytedance.douyin.desktop")
+        #expect(cfg.activePreset.app(for: .topRight)?.bundleID == "com.openai.codex")
+        #expect(cfg.activePreset.app(for: .topRight)?.fallbackPath == "/Applications/ChatGPT.app")
+        #expect(cfg.activePreset.app(for: .bottomLeft)?.bundleID == "com.google.antigravity")
+        #expect(cfg.activePreset.app(for: .bottomRight)?.bundleID == "com.stablyai.orca")
+
+        #expect(cfg.presets.contains(where: { $0.id == TilePreset.classicTrioID && $0.layoutMode == .threeColumns }))
+        #expect(cfg.presets.contains(where: { $0.id == TilePreset.classicDuoID && $0.layoutMode == .twoColumns }))
+    }
+
+    @Test("V2 AppConfig round-trip JSON encoding and decoding")
+    func v2RoundTrip() throws {
+        var cfg = AppConfig.defaultConfig
+        cfg.autoTileOnAppLaunch = true
+        cfg.displayChangeDebounceSeconds = 2.5
+        cfg.presets[0].split = SplitConfiguration(horizontalRatio: 0.42, verticalRatio: 0.58, gap: 8, outerPadding: 12)
+        cfg.presets[0].displayPreference = .specific(uuid: "614434BF-1076-489F-B4F4-47CAFBE4B744", name: "27G7S-PRO+")
+
+        let data = try ConfigCodec.encode(cfg)
+        let (decoded, migrated) = try ConfigCodec.decodeAndMigrate(data: data)
+
+        #expect(!migrated)
+        #expect(decoded == cfg)
+    }
+
+    @Test("Legacy V1 config migrates cleanly while preserving custom display, targets, and clamped ratios")
+    func legacyV1Migration() throws {
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "defaultMode": "threeColumns",
+          "preferredDisplayName": "27G7S-PRO+",
+          "horizontalRatio": 0.9,
+          "verticalRatio": 0.35,
+          "gap": 10,
+          "outerPadding": 8,
+          "autoLaunchMissingApps": false,
+          "targets": [
+            { "label": "Safari", "bundleID": "com.apple.Safari", "fallbackPath": "/Applications/Safari.app" },
+            { "label": "Notes", "bundleID": "com.apple.Notes", "fallbackPath": "/System/Applications/Notes.app" }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let (migratedCfg, didMigrate) = try ConfigCodec.decodeAndMigrate(data: legacyJSON)
+
+        #expect(didMigrate)
+        #expect(migratedCfg.schemaVersion == AppConfig.currentSchemaVersion)
+        #expect(migratedCfg.activePresetID == TilePreset.classicTrioID)
+        #expect(migratedCfg.autoLaunchMissingApps == false)
+
+        let quad = try #require(migratedCfg.presets.first(where: { $0.id == TilePreset.defaultQuadID }))
+        #expect(quad.split.horizontalRatio == 0.75) // clamped from 0.9
+        #expect(quad.split.verticalRatio == 0.35)
+        #expect(quad.split.gap == 10)
+        #expect(quad.split.outerPadding == 8)
+        #expect(quad.displayPreference.mode == .specific)
+        #expect(quad.displayPreference.displayName == "27G7S-PRO+")
+
+        // Custom v1 targets preserved in an extra migrated preset
+        let custom = try #require(migratedCfg.presets.first(where: { $0.name == "原配置迁移" }))
+        #expect(custom.layoutMode == .twoColumns)
+        #expect(custom.app(for: .left)?.bundleID == "com.apple.Safari")
+        #expect(custom.app(for: .right)?.bundleID == "com.apple.Notes")
+    }
+
+    @Test("ConfigFileStore persists, migrates legacy file on disk, and recovers from corrupted JSON")
+    func fileStorePersistenceAndRecovery() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AITileCoreTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("config.json")
+        let store = ConfigFileStore(fileURL: fileURL)
+
+        // Missing file -> default config
+        let initial = store.load()
+        #expect(initial.config == AppConfig.defaultConfig)
+        #expect(!initial.migrated)
+
+        // Save custom config & reload
+        var custom = AppConfig.defaultConfig
+        custom.presets[0].name = "我的四象限"
+        try store.save(custom)
+        let reloaded = store.load()
+        #expect(reloaded.config.presets[0].name == "我的四象限")
+
+        // Corrupted JSON -> graceful fallback to defaults
+        try Data("{not valid json".utf8).write(to: fileURL)
+        let recovered = store.load()
+        #expect(recovered.config == AppConfig.defaultConfig)
+    }
+
+    @Test("Switching preset layout mode preserves existing bound apps")
+    func presetLayoutModeSwitch() {
+        var preset = TilePreset.defaultQuadPreset
+        preset.switchLayoutMode(to: .threeColumns)
+        #expect(preset.slots.map(\.role) == [.left, .center, .right])
+        #expect(preset.app(for: .left)?.bundleID == AppBinding.douyin.bundleID)
+        #expect(preset.app(for: .center)?.bundleID == AppBinding.codex.bundleID)
+        #expect(preset.app(for: .right)?.bundleID == AppBinding.antigravity.bundleID)
+    }
+}
+
+@Suite("CLI Argument Parsing")
+struct CLIConfigTests {
+    @Test("No flags launches GUI menu bar mode; action flags enter one-shot CLI mode")
+    func parseModes() {
+        let guiOpts = CLIParser.parse(["AITrioTile"])
+        #expect(!guiOpts.isOneShotCLI)
+
+        let quadOpts = CLIParser.parse(["AITrioTile", "--4", "--display", "27G7S-PRO+", "--verbose"])
+        #expect(quadOpts.isOneShotCLI)
+        #expect(quadOpts.forceQuad)
+        #expect(quadOpts.displayQuery == "27G7S-PRO+")
+        #expect(quadOpts.verbose)
+
+        let presetOpts = CLIParser.parse(["AITrioTile", "--preset=AI 三等分", "--no-launch", "--dry-run"])
+        #expect(presetOpts.isOneShotCLI)
+        #expect(presetOpts.presetQuery == "AI 三等分")
+        #expect(presetOpts.noAutoLaunch)
+        #expect(presetOpts.dryRun)
+
+        let statusOpts = CLIParser.parse(["AITrioTile", "--status"])
+        #expect(statusOpts.isOneShotCLI)
+        #expect(statusOpts.showStatus)
+
+        let previewOpts = CLIParser.parse(["AITrioTile", "--render-ui-preview", "/tmp/previews"])
+        #expect(previewOpts.isOneShotCLI)
+        #expect(previewOpts.renderUIPreviewDir == "/tmp/previews")
+    }
+}

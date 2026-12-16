@@ -1,0 +1,1006 @@
+import AITileCore
+import AppKit
+import SwiftUI
+
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case presets
+    case automation
+    case general
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .presets: return "场景与布局"
+        case .automation: return "快捷键与自动化"
+        case .general: return "权限与通用"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .presets: return "rectangle.split.2x2"
+        case .automation: return "command"
+        case .general: return "checkmark.shield"
+        }
+    }
+}
+
+@MainActor
+private final class SettingsUIState: ObservableObject {
+    @Published var selectedTab: SettingsTab
+    @Published var selectedPresetID: UUID
+    @Published var pickingSlotRole: SlotRole?
+    @Published var confirmResetAll = false
+
+    init(activePresetID: UUID, initialTab: SettingsTab = .presets) {
+        self.selectedPresetID = activePresetID
+        self.selectedTab = initialTab
+    }
+}
+
+struct SettingsWindowView: View {
+    @ObservedObject var coordinator: TilingCoordinator
+    @Binding var initialSlotToEdit: SlotRole?
+
+    @StateObject private var ui: SettingsUIState
+
+    init(
+        coordinator: TilingCoordinator,
+        initialSlotToEdit: Binding<SlotRole?>,
+        initialTab: SettingsTab = .presets
+    ) {
+        self.coordinator = coordinator
+        self._initialSlotToEdit = initialSlotToEdit
+        self._ui = StateObject(
+            wrappedValue: SettingsUIState(
+                activePresetID: coordinator.config.activePresetID,
+                initialTab: initialTab
+            )
+        )
+    }
+
+    private var selectedPreset: TilePreset {
+        coordinator.config.presets.first(where: { $0.id == ui.selectedPresetID })
+            ?? coordinator.activePreset
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            settingsHeaderBar
+
+            Divider()
+
+            Group {
+                switch ui.selectedTab {
+                case .presets:
+                    presetsTab
+                case .automation:
+                    automationTab
+                case .general:
+                    generalTab
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(minWidth: 780, minHeight: 560)
+        .onAppear {
+            coordinator.refreshSystemState()
+            ui.selectedPresetID = coordinator.config.activePresetID
+            if let slot = initialSlotToEdit {
+                ui.selectedTab = .presets
+                ui.pickingSlotRole = slot
+                initialSlotToEdit = nil
+            }
+        }
+        .onChange(of: initialSlotToEdit) { newSlot in
+            if let slot = newSlot {
+                ui.selectedTab = .presets
+                ui.selectedPresetID = coordinator.config.activePresetID
+                ui.pickingSlotRole = slot
+                initialSlotToEdit = nil
+            }
+        }
+        .sheet(item: $ui.pickingSlotRole) { role in
+            AppPickerSheet(
+                slotRole: role,
+                currentBinding: selectedPreset.app(for: role),
+                onSelect: { newBinding in
+                    var updated = selectedPreset
+                    updated.setApp(newBinding, for: role)
+                    coordinator.updatePreset(updated)
+                    ui.pickingSlotRole = nil
+                },
+                onCancel: {
+                    ui.pickingSlotRole = nil
+                }
+            )
+        }
+    }
+
+    // MARK: - Top Preferences Tab Bar
+
+    private var settingsHeaderBar: some View {
+        HStack(spacing: 8) {
+            Spacer()
+            ForEach(SettingsTab.allCases) { tab in
+                let isSelected = ui.selectedTab == tab
+                Button {
+                    ui.selectedTab = tab
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 17, weight: isSelected ? .semibold : .regular))
+                        Text(tab.title)
+                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    }
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .frame(minWidth: 108)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(isSelected ? Color.accentColor.opacity(0.28) : Color.clear, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    // MARK: - Tab 1: Presets & Layout
+
+    private var presetsTab: some View {
+        HStack(spacing: 0) {
+            // Left preset list sidebar
+            VStack(spacing: 0) {
+                List(selection: $ui.selectedPresetID) {
+                    ForEach(coordinator.config.presets) { preset in
+                        presetSidebarRow(preset)
+                            .tag(preset.id)
+                    }
+                }
+                .listStyle(.sidebar)
+
+                Divider()
+
+                HStack(spacing: 6) {
+                    Menu {
+                        Button("新建四分屏场景 (2×2)") {
+                            let created = coordinator.addPreset(mode: .quad2x2)
+                            ui.selectedPresetID = created.id
+                        }
+                        Button("新建三等分场景 (3列)") {
+                            let created = coordinator.addPreset(mode: .threeColumns)
+                            ui.selectedPresetID = created.id
+                        }
+                        Button("新建两等分场景 (2列)") {
+                            let created = coordinator.addPreset(mode: .twoColumns)
+                            ui.selectedPresetID = created.id
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .frame(width: 22, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("新建场景预设")
+
+                    Button {
+                        if let dup = coordinator.duplicatePreset(selectedPreset.id) {
+                            ui.selectedPresetID = dup.id
+                        }
+                    } label: {
+                        Image(systemName: "plus.square.on.square")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("复制当前选中的场景")
+
+                    Button {
+                        let idToDelete = selectedPreset.id
+                        coordinator.deletePreset(idToDelete)
+                        ui.selectedPresetID = coordinator.config.activePresetID
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(coordinator.config.presets.count <= 1)
+                    .help("删除选中场景")
+
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+            .frame(width: 218)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
+
+            Divider()
+
+            // Right preset detail editor
+            ScrollView {
+                presetDetailEditor(for: selectedPreset)
+                    .padding(18)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func presetSidebarRow(_ preset: TilePreset) -> some View {
+        let isActive = preset.id == coordinator.config.activePresetID
+        return HStack(spacing: 8) {
+            Image(systemName: preset.layoutMode.symbolName)
+                .font(.system(size: 13))
+                .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(preset.name)
+                        .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if isActive {
+                        Text("当前")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.12), in: Capsule())
+                    }
+                }
+                Text(preset.layoutMode.shortName + " · " + displayShortTag(preset.displayPreference))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func displayShortTag(_ pref: DisplayPreference) -> String {
+        switch pref.mode {
+        case .autoExternal: return "自动外接屏"
+        case .primary: return "主屏"
+        case .specific: return pref.displayName ?? "指定显示器"
+        }
+    }
+
+    @ViewBuilder
+    private func presetDetailEditor(for preset: TilePreset) -> some View {
+        let resolvedDisp = coordinator.resolvedDisplay(for: preset)
+        let previewRect = resolvedDisp?.axVisibleRect ?? CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let isActive = preset.id == coordinator.config.activePresetID
+
+        VStack(alignment: .leading, spacing: 16) {
+            // Top bar: Name, Layout Mode, Activate & Tile buttons
+            HStack(alignment: .center, spacing: 10) {
+                TextField(
+                    "场景名称",
+                    text: Binding(
+                        get: { preset.name },
+                        set: { newName in
+                            var updated = preset
+                            updated.name = newName
+                            coordinator.updatePreset(updated)
+                        }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 14, weight: .semibold))
+                .frame(minWidth: 130, maxWidth: 190)
+
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { preset.layoutMode },
+                        set: { newMode in
+                            var updated = preset
+                            updated.switchLayoutMode(to: newMode)
+                            coordinator.updatePreset(updated)
+                        }
+                    )
+                ) {
+                    ForEach(LayoutMode.allCases) { mode in
+                        Text(mode.shortName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 140)
+
+                Spacer(minLength: 8)
+
+                if !isActive {
+                    Button("设为当前") {
+                        coordinator.selectPreset(preset.id)
+                    }
+                    .fixedSize()
+                }
+
+                Button {
+                    coordinator.selectPreset(preset.id)
+                    coordinator.tilePreset(preset)
+                } label: {
+                    Label("立即排布", systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .fixedSize()
+                .disabled(coordinator.isTiling)
+            }
+
+            // Interactive Canvas
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("交互布局画布")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    if preset.layoutMode == .quad2x2 {
+                        let hPct = Int(round(preset.split.horizontalRatio * 100))
+                        let vPct = Int(round(preset.split.verticalRatio * 100))
+                        Text("左右 \(hPct)%:\(100 - hPct)% · 上下 \(vPct)%:\(100 - vPct)%")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text("拖拽十字分割线可实时调节比例，双击中心点重置 50%×50%，点击任意格位可更换绑定应用。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+
+                QuadCanvasView(
+                    preset: preset,
+                    displayRect: previewRect,
+                    runningBundleIDs: coordinator.runningBundleIDs,
+                    isCompact: false,
+                    canvasHeight: 260,
+                    onSplitChanged: { updatedSplit in
+                        coordinator.updateSplit(updatedSplit, for: preset.id)
+                    },
+                    onResetSplit: {
+                        coordinator.resetSplit(for: preset.id)
+                    },
+                    onSlotTapped: { role in
+                        ui.pickingSlotRole = role
+                    }
+                )
+            }
+
+            // Split Ratios & Spacing Card
+            GroupBox("分割比例与间距") {
+                VStack(spacing: 10) {
+                    if preset.layoutMode == .quad2x2 {
+                        HStack(spacing: 10) {
+                            Text("左右比例")
+                                .frame(width: 68, alignment: .leading)
+                            Slider(
+                                value: Binding(
+                                    get: { preset.split.horizontalRatio },
+                                    set: { val in
+                                        var s = preset.split
+                                        s.horizontalRatio = (val * 100).rounded() / 100
+                                        coordinator.updateSplit(s, for: preset.id)
+                                    }
+                                ),
+                                in: SplitConfiguration.minRatio...SplitConfiguration.maxRatio
+                            )
+                            let hPct = Int(round(preset.split.horizontalRatio * 100))
+                            Text("\(hPct)% / \(100 - hPct)%")
+                                .font(.system(size: 12).monospacedDigit())
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(width: 78, alignment: .trailing)
+                        }
+
+                        HStack(spacing: 10) {
+                            Text("上下比例")
+                                .frame(width: 68, alignment: .leading)
+                            Slider(
+                                value: Binding(
+                                    get: { preset.split.verticalRatio },
+                                    set: { val in
+                                        var s = preset.split
+                                        s.verticalRatio = (val * 100).rounded() / 100
+                                        coordinator.updateSplit(s, for: preset.id)
+                                    }
+                                ),
+                                in: SplitConfiguration.minRatio...SplitConfiguration.maxRatio
+                            )
+                            let vPct = Int(round(preset.split.verticalRatio * 100))
+                            Text("\(vPct)% / \(100 - vPct)%")
+                                .font(.system(size: 12).monospacedDigit())
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(width: 78, alignment: .trailing)
+                        }
+                    }
+
+                    HStack(spacing: 18) {
+                        HStack(spacing: 8) {
+                            Text("窗口间距")
+                                .frame(width: 68, alignment: .leading)
+                            Slider(
+                                value: Binding(
+                                    get: { preset.split.gap },
+                                    set: { val in
+                                        var s = preset.split
+                                        s.gap = val.rounded()
+                                        coordinator.updateSplit(s, for: preset.id)
+                                    }
+                                ),
+                                in: SplitConfiguration.minGap...SplitConfiguration.maxGap
+                            )
+                            Text("\(Int(preset.split.gap)) pt")
+                                .font(.system(size: 12).monospacedDigit())
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(width: 44, alignment: .trailing)
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("屏幕边距")
+                                .frame(width: 60, alignment: .leading)
+                            Slider(
+                                value: Binding(
+                                    get: { preset.split.outerPadding },
+                                    set: { val in
+                                        var s = preset.split
+                                        s.outerPadding = val.rounded()
+                                        coordinator.updateSplit(s, for: preset.id)
+                                    }
+                                ),
+                                in: SplitConfiguration.minOuterPadding...SplitConfiguration.maxOuterPadding
+                            )
+                            Text("\(Int(preset.split.outerPadding)) pt")
+                                .font(.system(size: 12).monospacedDigit())
+                                .fixedSize(horizontal: true, vertical: false)
+                                .frame(width: 44, alignment: .trailing)
+                        }
+                    }
+
+                    HStack {
+                        if preset.layoutMode == .quad2x2 {
+                            Button("一键重置为 50% × 50%") {
+                                coordinator.resetSplit(for: preset.id)
+                            }
+                            .controlSize(.small)
+                            .disabled(preset.split.horizontalRatio == 0.5 && preset.split.verticalRatio == 0.5)
+                        }
+                        Spacer()
+                        Button("清零间距与边距") {
+                            var s = preset.split
+                            s.gap = 0
+                            s.outerPadding = 0
+                            coordinator.updateSplit(s, for: preset.id)
+                        }
+                        .controlSize(.small)
+                        .disabled(preset.split.gap == 0 && preset.split.outerPadding == 0)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // Target Display Binding Card
+            GroupBox("目标显示器与专属快捷键") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("目标显示器")
+                            .frame(width: 82, alignment: .leading)
+
+                        Picker(
+                            "",
+                            selection: Binding<String>(
+                                get: { displayPickerTag(for: preset.displayPreference) },
+                                set: { tag in
+                                    var updated = preset
+                                    updated.displayPreference = displayPreference(fromTag: tag)
+                                    coordinator.updatePreset(updated)
+                                }
+                            )
+                        ) {
+                            Text("自动选择外接大屏（优先 ≥24\"，无外接则回退主屏）").tag("auto")
+                            Text("始终使用主显示器").tag("primary")
+                            Divider()
+                            ForEach(coordinator.screens) { screen in
+                                let diagText = screen.diagonalInches > 0
+                                    ? String(format: " · %.1f\"", screen.diagonalInches)
+                                    : ""
+                                Text("\(screen.name)（\(screen.resolutionSummary)\(diagText)）")
+                                    .tag("screen:\(screen.id)")
+                            }
+                            if preset.displayPreference.mode == .specific,
+                               !isSpecificScreenConnected(preset.displayPreference) {
+                                Divider()
+                                Text("已记忆（当前未连接）：\(preset.displayPreference.displayName ?? preset.displayPreference.displayUUID ?? "未知屏幕")")
+                                    .tag("disconnected")
+                            }
+                        }
+                        .labelsHidden()
+                    }
+
+                    if let disp = resolvedDisp {
+                        HStack(spacing: 6) {
+                            Image(systemName: disp.fellBackToPrimary ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(disp.fellBackToPrimary ? .orange : .green)
+                                .font(.system(size: 11))
+                            Text("当前解析结果：\(disp.screen.name) · 可用区 \(disp.screen.visibleSummary)（\(disp.matchReason)）")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Text("场景快捷键")
+                            .frame(width: 82, alignment: .leading)
+                        HotkeyRecorderView(
+                            combo: preset.hotkey,
+                            placeholder: "可选：为此场景设专属快捷键",
+                            onChange: { combo in
+                                var updated = preset
+                                updated.hotkey = combo
+                                coordinator.updatePreset(updated, reRegisterHotkeys: true)
+                            }
+                        )
+                        Spacer()
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // Per-Slot App Bindings
+            GroupBox("格位应用绑定") {
+                VStack(spacing: 8) {
+                    ForEach(preset.slots) { slot in
+                        HStack(spacing: 10) {
+                            Text(slot.role.displayName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 40, alignment: .leading)
+
+                            if let app = slot.app {
+                                Image(nsImage: InstalledAppsCatalog.icon(for: app))
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .frame(width: 24, height: 24)
+
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 5) {
+                                        Text(app.label)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                        Circle()
+                                            .fill(coordinator.isAppRunning(app.bundleID) ? Color.green : Color.secondary.opacity(0.35))
+                                            .frame(width: 6, height: 6)
+                                    }
+                                    Text(app.bundleID)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Image(systemName: "app.dashed")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                Text("未绑定应用")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            Button("选择应用…") {
+                                ui.pickingSlotRole = slot.role
+                            }
+                            .controlSize(.small)
+
+                            if slot.app != nil {
+                                Button {
+                                    var updated = preset
+                                    updated.setApp(nil, for: slot.role)
+                                    coordinator.updatePreset(updated)
+                                } label: {
+                                    Image(systemName: "xmark.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("清空此格位")
+                                .accessibilityLabel("清空此格位")
+                            }
+                        }
+                        if slot.role != preset.slots.last?.role {
+                            Divider()
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func displayPickerTag(for pref: DisplayPreference) -> String {
+        switch pref.mode {
+        case .autoExternal:
+            return "auto"
+        case .primary:
+            return "primary"
+        case .specific:
+            if let matched = matchedConnectedScreen(for: pref) {
+                return "screen:\(matched.id)"
+            }
+            return "disconnected"
+        }
+    }
+
+    private func matchedConnectedScreen(for pref: DisplayPreference) -> ScreenDescriptor? {
+        if let uuid = pref.displayUUID,
+           let match = coordinator.screens.first(where: { $0.uuid?.caseInsensitiveCompare(uuid) == .orderedSame }) {
+            return match
+        }
+        if let name = pref.displayName,
+           let match = coordinator.screens.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            return match
+        }
+        return nil
+    }
+
+    private func isSpecificScreenConnected(_ pref: DisplayPreference) -> Bool {
+        matchedConnectedScreen(for: pref) != nil
+    }
+
+    private func displayPreference(fromTag tag: String) -> DisplayPreference {
+        if tag == "auto" { return .autoExternal }
+        if tag == "primary" { return .primary }
+        if tag.hasPrefix("screen:") {
+            let screenID = String(tag.dropFirst("screen:".count))
+            if let screen = coordinator.screens.first(where: { $0.id == screenID }) {
+                return .specific(uuid: screen.uuid, name: screen.name)
+            }
+        }
+        return selectedPreset.displayPreference
+    }
+
+    // MARK: - Tab 2: Shortcuts & Automation
+
+    private var automationTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("全局一键排布快捷键") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("一键排布当前场景")
+                                .font(.system(size: 13, weight: .medium))
+                            Spacer()
+                            HotkeyRecorderView(
+                                combo: coordinator.config.globalHotkey,
+                                onChange: { combo in
+                                    coordinator.setGlobalHotkey(combo)
+                                }
+                            )
+                            Button("恢复默认") {
+                                coordinator.setGlobalHotkey(.defaultQuadHotkey)
+                            }
+                            .controlSize(.small)
+                        }
+
+                        if let err = coordinator.hotkeyError {
+                            Label(err, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("使用 macOS 原生 Carbon 全局热键，无需开启「输入监控」权限。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                GroupBox("自动拉起与自动归位") {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("手动排布时自动拉起未运行的应用")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("点击「立即排布」或触发快捷键时，自动打开未启动的绑定应用并在后台等待主窗口出现后落位。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { coordinator.config.autoLaunchMissingApps },
+                                    set: { val in
+                                        coordinator.config.autoLaunchMissingApps = val
+                                        coordinator.persistConfig(immediate: true)
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel("手动排布时自动拉起未运行的应用")
+                        }
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center, spacing: 16) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("外接显示器插拔 / 分辨率变化时防抖自动归位")
+                                        .font(.system(size: 13, weight: .medium))
+                                    Text("仅重新排布当前场景中已运行的窗口，不会在唤醒或插拔屏幕时意外拉起未打开的应用。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 12)
+                                Toggle(
+                                    "",
+                                    isOn: Binding(
+                                        get: { coordinator.config.autoTileOnDisplayChange },
+                                        set: { val in
+                                            coordinator.config.autoTileOnDisplayChange = val
+                                            coordinator.persistConfig(immediate: true)
+                                        }
+                                    )
+                                )
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .accessibilityLabel("外接显示器插拔或分辨率变化时防抖自动归位")
+                            }
+
+                            if coordinator.config.autoTileOnDisplayChange {
+                                HStack(spacing: 10) {
+                                    Text("防抖延迟")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                    Slider(
+                                        value: Binding(
+                                            get: { coordinator.config.displayChangeDebounceSeconds },
+                                            set: { val in
+                                                coordinator.config.displayChangeDebounceSeconds = (val * 2).rounded() / 2
+                                                coordinator.persistConfig(immediate: false)
+                                            }
+                                        ),
+                                        in: 0.5...5.0,
+                                        step: 0.5
+                                    )
+                                    .controlSize(.small)
+                                    .frame(maxWidth: 220)
+                                    Text(String(format: "%.1f 秒", coordinator.config.displayChangeDebounceSeconds))
+                                        .font(.system(size: 12).monospacedDigit())
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .frame(width: 48, alignment: .trailing)
+                                }
+                                .padding(.leading, 12)
+                            }
+                        }
+
+                        Divider()
+
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("绑定应用启动时自动归位（克制模式，默认关闭）")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("开启后，当当前场景绑定的某个应用刚启动时，仅将该应用主窗口落位到其对应格位，不干扰其他窗口。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { coordinator.config.autoTileOnAppLaunch },
+                                    set: { val in
+                                        coordinator.config.autoTileOnAppLaunch = val
+                                        coordinator.persistConfig(immediate: true)
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel("绑定应用启动时自动归位")
+                        }
+
+                        Divider()
+
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("排布完成后将目标窗口置于前台")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("确保四个象限的窗口清晰可见、不被后台其他窗口遮挡。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { coordinator.config.raiseTiledWindows },
+                                    set: { val in
+                                        coordinator.config.raiseTiledWindows = val
+                                        coordinator.persistConfig(immediate: true)
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel("排布完成后将目标窗口置于前台")
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    // MARK: - Tab 3: Permissions & General
+
+    private var generalTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("辅助功能（Accessibility）权限") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: coordinator.axTrusted ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .font(.system(size: 22))
+                                .foregroundStyle(coordinator.axTrusted ? .green : .orange)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(coordinator.axTrusted ? "已获得辅助功能权限" : "尚未授予辅助功能权限")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                Text(coordinator.axTrusted
+                                     ? "可正常通过 AXUIElement 精确移动与调整所有目标应用窗口。"
+                                     : "macOS 要求在「隐私与安全性 → 辅助功能」勾选本应用后才能调整其他应用窗口。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            Button("重新检测") {
+                                coordinator.refreshSystemState()
+                            }
+
+                            Button("打开系统设置") {
+                                coordinator.requestAccessibilityPermission()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+
+                        Text("提示：本机安装包使用固定 Apple Development 证书与 Hardened Runtime 签名。若之前添加过旧版临时签名条目导致开关已开仍无效，请在辅助功能列表中先删除旧条目，再点击左下角「＋」重新添加。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                GroupBox("启动与系统集成") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("登录 macOS 时自动启动")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text(coordinator.loginItemStatusText)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { coordinator.loginItemEnabled },
+                                    set: { coordinator.setLaunchAtLogin($0) }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel("登录 macOS 时自动启动")
+                        }
+
+                        if let banner = coordinator.statusBannerMessage {
+                            Text(banner)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.orange)
+                        }
+
+                        Divider()
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("台前调度（Stage Manager）兼容状态")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text(coordinator.stageManagerEnabled
+                                     ? "检测到已开启台前调度：排布时会自动合并目标窗口组后再落位。"
+                                     : "当前未开启台前调度：直接通过 AXUIElement 高速落位。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(coordinator.stageManagerEnabled ? "已开启" : "未开启")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                GroupBox("配置文件与恢复") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("配置文件路径")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text(coordinator.store.fileURL.path)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Button("在访达中显示") {
+                                if !FileManager.default.fileExists(atPath: coordinator.store.fileURL.path) {
+                                    coordinator.persistConfig(immediate: true)
+                                }
+                                NSWorkspace.shared.activateFileViewerSelecting([coordinator.store.fileURL])
+                            }
+                            .controlSize(.small)
+                        }
+
+                        Divider()
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("恢复默认场景与设置")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text("重置为内置默认「四分屏默认」「AI 三等分（经典）」「AI 两等分（经典）」场景及默认快捷键。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("恢复默认…", role: .destructive) {
+                                ui.confirmResetAll = true
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(20)
+        }
+        .confirmationDialog(
+            "确认恢复默认设置？",
+            isPresented: $ui.confirmResetAll,
+            titleVisibility: .visible
+        ) {
+            Button("恢复默认", role: .destructive) {
+                coordinator.resetAllDefaults()
+                ui.selectedPresetID = coordinator.config.activePresetID
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("自定义场景与比例将被重置为默认配置。")
+        }
+    }
+}

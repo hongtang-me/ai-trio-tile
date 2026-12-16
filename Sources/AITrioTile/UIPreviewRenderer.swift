@@ -1,0 +1,331 @@
+import AITileCore
+import AppKit
+import Foundation
+import SwiftUI
+
+@MainActor
+enum UIPreviewRenderer {
+    static func renderAllPreviews(toDirectory dirPath: String) -> Int32 {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        } catch {
+            fputs("Failed to create preview directory: \(error)\n", stderr)
+            return 1
+        }
+
+        // Use an isolated temporary config store with balanced 50%:50% default presets
+        // so rendering previews never mutates the user's real config.json.
+        let tempConfigURL = dirURL.appendingPathComponent(".preview-config.json")
+        defer { try? FileManager.default.removeItem(at: tempConfigURL) }
+        let store = ConfigFileStore(fileURL: tempConfigURL)
+        try? store.save(.defaultConfig)
+
+        let coordinator = TilingCoordinator(store: store, registerHotkeys: false)
+        let previewDisplay = coordinator.activeResolvedDisplay
+        let sampleRect = previewDisplay?.axVisibleRect ?? CGRect(x: 0, y: 30, width: 2560, height: 1359)
+        let sampleSlots = GeometryEngine.computeQuadRects(in: sampleRect, split: .balanced)
+        let sampleResults: [WindowPlacementResult] = TilePreset.defaultQuadPreset.slots.compactMap { slot in
+            guard let appBinding = slot.app, let rect = sampleSlots[slot.role] else { return nil }
+            return WindowPlacementResult(
+                role: slot.role,
+                app: appBinding,
+                targetRect: rect,
+                beforeRect: rect,
+                actualRect: rect,
+                status: .exact,
+                attempts: 1,
+                crossDisplayMoved: false,
+                note: nil
+            )
+        }
+        let sampleReport = TilingRunReport(
+            timestamp: Date(),
+            presetID: TilePreset.defaultQuadID,
+            presetName: TilePreset.defaultQuadPreset.name,
+            resolvedDisplay: previewDisplay,
+            axTrusted: true,
+            stageManagerEnabled: false,
+            results: sampleResults,
+            errorMessage: nil
+        )
+        coordinator.injectPreviewState(axTrusted: true, lastReport: sampleReport)
+
+        let jobs: [(name: String, appearance: NSAppearance.Name, fixedSize: NSSize?, popoverCard: Bool, makeView: () -> AnyView)] = [
+            (
+                "popover-quad-dark.png",
+                .darkAqua,
+                nil,
+                true,
+                {
+                    AnyView(
+                        MenuBarPopoverView(
+                            coordinator: coordinator,
+                            initialShowFineTune: false,
+                            onOpenSettings: { _ in },
+                            onQuit: {}
+                        )
+                    )
+                }
+            ),
+            (
+                "popover-quad-light.png",
+                .aqua,
+                nil,
+                true,
+                {
+                    AnyView(
+                        MenuBarPopoverView(
+                            coordinator: coordinator,
+                            initialShowFineTune: false,
+                            onOpenSettings: { _ in },
+                            onQuit: {}
+                        )
+                    )
+                }
+            ),
+            (
+                "popover-finetune-dark.png",
+                .darkAqua,
+                nil,
+                true,
+                {
+                    AnyView(
+                        MenuBarPopoverView(
+                            coordinator: coordinator,
+                            initialShowFineTune: true,
+                            initialShowResultDetails: true,
+                            onOpenSettings: { _ in },
+                            onQuit: {}
+                        )
+                    )
+                }
+            ),
+            (
+                "settings-presets-dark.png",
+                .darkAqua,
+                NSSize(width: 860, height: 660),
+                false,
+                {
+                    AnyView(
+                        SettingsWindowView(
+                            coordinator: coordinator,
+                            initialSlotToEdit: .constant(nil),
+                            initialTab: .presets
+                        )
+                    )
+                }
+            ),
+            (
+                "settings-presets-light.png",
+                .aqua,
+                NSSize(width: 860, height: 660),
+                false,
+                {
+                    AnyView(
+                        SettingsWindowView(
+                            coordinator: coordinator,
+                            initialSlotToEdit: .constant(nil),
+                            initialTab: .presets
+                        )
+                    )
+                }
+            ),
+            (
+                "settings-automation-dark.png",
+                .darkAqua,
+                NSSize(width: 860, height: 660),
+                false,
+                {
+                    AnyView(
+                        SettingsWindowView(
+                            coordinator: coordinator,
+                            initialSlotToEdit: .constant(nil),
+                            initialTab: .automation
+                        )
+                    )
+                }
+            ),
+            (
+                "settings-general-dark.png",
+                .darkAqua,
+                NSSize(width: 860, height: 660),
+                false,
+                {
+                    AnyView(
+                        SettingsWindowView(
+                            coordinator: coordinator,
+                            initialSlotToEdit: .constant(nil),
+                            initialTab: .general
+                        )
+                    )
+                }
+            ),
+            (
+                "app-picker-dark.png",
+                .darkAqua,
+                NSSize(width: 460, height: 480),
+                false,
+                {
+                    AnyView(
+                        AppPickerSheet(
+                            slotRole: .topLeft,
+                            currentBinding: .douyin,
+                            onSelect: { _ in },
+                            onCancel: {}
+                        )
+                    )
+                }
+            ),
+        ]
+
+        var allOK = true
+        for job in jobs {
+            let outputURL = dirURL.appendingPathComponent(job.name)
+            do {
+                let measured = try renderView(
+                    job.makeView(),
+                    fixedSize: job.fixedSize,
+                    appearanceName: job.appearance,
+                    popoverCard: job.popoverCard,
+                    to: outputURL
+                )
+                print("Rendered \(outputURL.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
+            } catch {
+                fputs("Failed to render \(job.name): \(error)\n", stderr)
+                allOK = false
+            }
+        }
+
+        // Also render 3-column preset view in popover to verify switching layout mode
+        coordinator.selectPreset(TilePreset.classicTrioID)
+        coordinator.injectPreviewState(axTrusted: true, lastReport: nil)
+        let trioURL = dirURL.appendingPathComponent("popover-trio-dark.png")
+        do {
+            let measured = try renderView(
+                AnyView(
+                    MenuBarPopoverView(
+                        coordinator: coordinator,
+                        onOpenSettings: { _ in },
+                        onQuit: {}
+                    )
+                ),
+                fixedSize: nil,
+                appearanceName: .darkAqua,
+                popoverCard: true,
+                to: trioURL
+            )
+            print("Rendered \(trioURL.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
+        } catch {
+            fputs("Failed to render popover-trio-dark.png: \(error)\n", stderr)
+            allOK = false
+        }
+
+        return allOK ? 0 : 1
+    }
+
+    private static func renderView(
+        _ rootView: AnyView,
+        fixedSize: NSSize?,
+        appearanceName: NSAppearance.Name,
+        popoverCard: Bool,
+        to outputURL: URL
+    ) throws -> NSSize {
+        let colorScheme: ColorScheme = (appearanceName == .darkAqua) ? .dark : .light
+        let decoratedView: AnyView
+        if popoverCard {
+            decoratedView = AnyView(
+                rootView
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor).opacity(0.9), lineWidth: 1)
+                    )
+                    .padding(14)
+                    .background(colorScheme == .dark ? Color(white: 0.12) : Color(white: 0.88))
+                    .environment(\.colorScheme, colorScheme)
+            )
+        } else {
+            decoratedView = AnyView(
+                rootView
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .environment(\.colorScheme, colorScheme)
+            )
+        }
+
+        let appearance = NSAppearance(named: appearanceName)
+        let hosting = NSHostingController(rootView: decoratedView)
+        hosting.sizingOptions = (fixedSize == nil) ? .preferredContentSize : []
+        hosting.view.appearance = appearance
+
+        let initialSize = fixedSize ?? NSSize(width: 428, height: 600)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -10000, y: -10000), size: initialSize),
+            styleMask: popoverCard ? [.borderless] : [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = appearance
+        window.isOpaque = true
+        window.backgroundColor = .windowBackgroundColor
+        window.contentViewController = hosting
+
+        // Allow SwiftUI onAppear & auto-sizing pass to complete cleanly
+        hosting.view.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+
+        let finalSize: NSSize
+        if let fixedSize {
+            finalSize = fixedSize
+        } else {
+            let fit = hosting.view.fittingSize
+            finalSize = NSSize(width: max(fit.width, 100), height: max(fit.height, 100))
+        }
+
+        window.setContentSize(finalSize)
+        hosting.view.frame = NSRect(origin: .zero, size: finalSize)
+        hosting.view.needsLayout = true
+        hosting.view.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        hosting.view.layoutSubtreeIfNeeded()
+        hosting.view.displayIfNeeded()
+
+        guard let targetView = window.contentView else {
+            throw NSError(domain: "UIPreviewRenderer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing contentView"])
+        }
+
+        let scale: CGFloat = 2.0
+        let pxW = max(Int(round(targetView.bounds.width * scale)), 1)
+        let pxH = max(Int(round(targetView.bounds.height * scale)), 1)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pxW,
+            pixelsHigh: pxH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            throw NSError(domain: "UIPreviewRenderer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate bitmap"])
+        }
+        rep.size = targetView.bounds.size
+
+        appearance?.performAsCurrentDrawingAppearance {
+            targetView.cacheDisplay(in: targetView.bounds, to: rep)
+        }
+
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            throw NSError(domain: "UIPreviewRenderer", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG"])
+        }
+        try pngData.write(to: outputURL, options: [.atomic])
+        window.orderOut(nil)
+        return targetView.bounds.size
+    }
+}

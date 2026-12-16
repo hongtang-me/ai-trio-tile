@@ -720,7 +720,13 @@ struct HabitEngineTests {
         let avgSingleOpMs = avgCombinedMs / 4.0
 
         print(String(format: "[HabitEngine 500-event benchmark] 4-op combined avg: %.3f ms | single inference avg: %.3f ms", avgCombinedMs, avgSingleOpMs))
+        #if DEBUG
+        // Unoptimized (-Onone) debug builds on virtualized CI VMs run ~10-20x slower than Release (-O)
+        #expect(avgCombinedMs < 40.0)
+        #expect(avgSingleOpMs < 10.0)
+        #else
         #expect(avgCombinedMs < 5.0)
         #expect(avgSingleOpMs < 2.0)
+        #endif
     }
 }

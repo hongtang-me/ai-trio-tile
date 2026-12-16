@@ -89,7 +89,7 @@ private struct QuadSlotCardView: View {
     let isSelected: Bool
     let pixelRect: CGRect
     let cardSize: CGSize
-    var onTap: (() -> Void)?
+    var onTap: ((SlotRole) -> Void)?
 
     @StateObject private var hoverState = QuadSlotHoverState()
 
@@ -118,7 +118,7 @@ private struct QuadSlotCardView: View {
         }()
 
         Button {
-            onTap?()
+            onTap?(role)
         } label: {
             ZStack {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -218,6 +218,7 @@ struct QuadCanvasView: View {
     let canvasHeight: CGFloat
     let ratioBounds: GeometryEngine.QuadRatioBounds
     let selectedSlot: SlotRole?
+    let appliesLiveToWindows: Bool
     @ObservedObject var draftStore: SplitDraftStore
     var onLivePreviewSplit: ((SplitConfiguration) -> Void)?
     var onCommitSplit: (SplitConfiguration) -> Void
@@ -234,6 +235,7 @@ struct QuadCanvasView: View {
         canvasHeight: CGFloat? = nil,
         ratioBounds: GeometryEngine.QuadRatioBounds = .unconstrained,
         selectedSlot: SlotRole? = nil,
+        appliesLiveToWindows: Bool = true,
         draftStore: SplitDraftStore,
         onLivePreviewSplit: ((SplitConfiguration) -> Void)? = nil,
         onCommitSplit: @escaping (SplitConfiguration) -> Void,
@@ -247,6 +249,7 @@ struct QuadCanvasView: View {
         self.canvasHeight = canvasHeight ?? (isCompact ? 208 : 264)
         self.ratioBounds = ratioBounds
         self.selectedSlot = selectedSlot
+        self.appliesLiveToWindows = appliesLiveToWindows
         self.draftStore = draftStore
         self.onLivePreviewSplit = onLivePreviewSplit
         self.onCommitSplit = onCommitSplit
@@ -373,7 +376,7 @@ struct QuadCanvasView: View {
                 isSelected: selectedSlot == role,
                 pixelRect: computedSlots[role] ?? .zero,
                 cardSize: frame.size,
-                onTap: onSlotTapped.map { handler in { handler(role) } }
+                onTap: onSlotTapped
             )
             .frame(width: frame.width, height: frame.height)
             .offset(x: frame.minX, y: frame.minY)
@@ -549,7 +552,7 @@ struct QuadCanvasView: View {
                 isSelected: selectedSlot == role,
                 pixelRect: computedSlots[role] ?? .zero,
                 cardSize: frame.size,
-                onTap: onSlotTapped.map { handler in { handler(role) } }
+                onTap: onSlotTapped
             )
             .frame(width: frame.width, height: frame.height)
             .offset(x: frame.minX, y: frame.minY)

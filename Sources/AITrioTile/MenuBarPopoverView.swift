@@ -37,15 +37,21 @@ private final class SliderEditTracker: ObservableObject {
 }
 
 /// Leaf view for a single recommended slot app row so hover redraws ONLY the hovered row.
+/// Stores `presetID` and `targetRole` as value properties so SwiftUI structural diffing never
+/// retains a stale `onSelect` closure when the user switches editing from one slot to another.
 private struct RecommendedSlotAppRowView: View {
+    let presetID: UUID
+    let targetRole: SlotRole
     let item: SlotRecommendationItem
     let otherRole: SlotRole?
-    var onSelect: () -> Void
+    var onSelect: (UUID, SlotRole) -> Void
 
     @StateObject private var hoverState = RowHoverState()
 
     var body: some View {
-        Button(action: onSelect) {
+        Button {
+            onSelect(presetID, targetRole)
+        } label: {
             HStack(spacing: 8) {
                 Image(nsImage: InstalledAppsCatalog.icon(for: item.binding))
                     .resizable()
@@ -106,8 +112,8 @@ private struct HabitRecommendationCardView: View {
     let currentLayoutMode: LayoutMode
     let slotBindings: [AppBinding]
     let isTiling: Bool
-    var onApply: () -> Void
-    var onDismiss: () -> Void
+    var onApply: (LayoutRecommendation) -> Void
+    var onDismiss: (LayoutRecommendation) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -142,14 +148,18 @@ private struct HabitRecommendationCardView: View {
 
                 Spacer(minLength: 4)
 
-                Button("一键应用", action: onApply)
-                    .font(.system(size: 11, weight: .medium))
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .disabled(isTiling)
+                Button("一键应用") {
+                    onApply(recommendation)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(isTiling)
 
-                Button("忽略", action: onDismiss)
+                Button("忽略") {
+                    onDismiss(recommendation)
+                }
                     .font(.system(size: 11))
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
@@ -192,16 +202,22 @@ private struct HabitRecommendationCardView: View {
 
 /// Leaf view for a single running app row so hover transitions redraw ONLY the hovered row
 /// instead of rebuilding the entire popover or canvas.
+/// Stores `presetID` and `targetRole` as value properties so SwiftUI structural diffing always
+/// updates the row when the user switches target slot (e.g. Left -> Right in 2-column mode).
 private struct RunningAppRowView: View {
+    let presetID: UUID
+    let targetRole: SlotRole
     let item: RunningAppItem
     let isCurrent: Bool
     let otherRole: SlotRole?
-    var onSelect: () -> Void
+    var onSelect: (UUID, SlotRole) -> Void
 
     @StateObject private var hoverState = RowHoverState()
 
     var body: some View {
-        Button(action: onSelect) {
+        Button {
+            onSelect(presetID, targetRole)
+        } label: {
             HStack(spacing: 8) {
                 Image(nsImage: InstalledAppsCatalog.icon(for: item.binding))
                     .resizable()
@@ -260,12 +276,13 @@ private struct RunningAppRowView: View {
 /// Leaf status bar below the canvas that observes `draftStore` so ratio text & Reset button stay
 /// 100% live during 160Hz drags without invalidating `MenuBarPopoverView.body`.
 private struct PopoverSplitStatusRowView: View {
+    let presetID: UUID
     let layoutMode: LayoutMode
     let committedSplit: SplitConfiguration
     let showFineTune: Bool
     @ObservedObject var draftStore: SplitDraftStore
     var onToggleFineTune: () -> Void
-    var onReset: () -> Void
+    var onReset: (UUID) -> Void
 
     var body: some View {
         let activeSplit = draftStore.draftSplit ?? committedSplit
@@ -302,11 +319,13 @@ private struct PopoverSplitStatusRowView: View {
             .controlSize(.small)
 
             if layoutMode == .quad2x2 {
-                Button("重置 50%", action: onReset)
-                    .font(.system(size: 11))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(abs(activeSplit.horizontalRatio - 0.5) < 0.002 && abs(activeSplit.verticalRatio - 0.5) < 0.002)
+                Button("重置 50%") {
+                    onReset(presetID)
+                }
+                .font(.system(size: 11))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(abs(activeSplit.horizontalRatio - 0.5) < 0.002 && abs(activeSplit.verticalRatio - 0.5) < 0.002)
             }
         }
     }
@@ -315,12 +334,13 @@ private struct PopoverSplitStatusRowView: View {
 /// Fine-tune sliders observing `draftStore` so dragging sliders updates only the canvas, readout,
 /// and sliders at 160Hz, committing to `TilingCoordinator` once on release.
 private struct PopoverFineTuneControlsView: View {
+    let presetID: UUID
     let layoutMode: LayoutMode
     let committedSplit: SplitConfiguration
     let bounds: GeometryEngine.QuadRatioBounds
     @ObservedObject var draftStore: SplitDraftStore
-    var onLivePreviewSplit: (SplitConfiguration) -> Void
-    var onCommitSplit: (SplitConfiguration) -> Void
+    var onLivePreviewSplit: (UUID, SplitConfiguration) -> Void
+    var onCommitSplit: (UUID, SplitConfiguration) -> Void
 
     @StateObject private var editTracker = SliderEditTracker()
 
@@ -332,9 +352,9 @@ private struct PopoverFineTuneControlsView: View {
         guard updated != activeSplit else { return }
         if editTracker.isEditing {
             draftStore.update(updated)
-            onLivePreviewSplit(updated)
+            onLivePreviewSplit(presetID, updated)
         } else {
-            onCommitSplit(updated)
+            onCommitSplit(presetID, updated)
             draftStore.clear()
         }
     }
@@ -342,7 +362,7 @@ private struct PopoverFineTuneControlsView: View {
     private func handleEditingChanged(_ editing: Bool) {
         editTracker.isEditing = editing
         if !editing, let finalSplit = draftStore.draftSplit {
-            onCommitSplit(finalSplit)
+            onCommitSplit(presetID, finalSplit)
             draftStore.clear()
         }
     }
@@ -541,12 +561,12 @@ struct MenuBarPopoverView: View {
                     currentLayoutMode: preset.layoutMode,
                     slotBindings: recommendation.slots.map { coordinator.resolvedBinding(for: $0.bundleID) },
                     isTiling: coordinator.isTiling,
-                    onApply: {
+                    onApply: { rec in
                         ui.draftStore.clear()
-                        coordinator.applyRecommendation(recommendation)
+                        coordinator.applyRecommendation(rec)
                     },
-                    onDismiss: {
-                        coordinator.dismissRecommendation(recommendation)
+                    onDismiss: { rec in
+                        coordinator.dismissRecommendation(rec)
                     }
                 )
             }
@@ -761,6 +781,7 @@ struct MenuBarPopoverView: View {
             )
 
             PopoverSplitStatusRowView(
+                presetID: currentPreset.id,
                 layoutMode: currentPreset.layoutMode,
                 committedSplit: activeSplit,
                 showFineTune: ui.showFineTune,
@@ -771,9 +792,9 @@ struct MenuBarPopoverView: View {
                         ui.editingSlot = nil
                     }
                 },
-                onReset: {
+                onReset: { presetID in
                     ui.draftStore.clear()
-                    coordinator.resetSplit(for: currentPreset.id, liveApply: true)
+                    coordinator.resetSplit(for: presetID, liveApply: true)
                 }
             )
 
@@ -782,15 +803,16 @@ struct MenuBarPopoverView: View {
                 inlineRunningAppPicker(for: editingRole)
             } else if ui.showFineTune {
                 PopoverFineTuneControlsView(
+                    presetID: currentPreset.id,
                     layoutMode: currentPreset.layoutMode,
                     committedSplit: activeSplit,
                     bounds: bounds,
                     draftStore: ui.draftStore,
-                    onLivePreviewSplit: { updatedSplit in
-                        coordinator.previewLiveSplit(updatedSplit, for: currentPreset.id)
+                    onLivePreviewSplit: { presetID, updatedSplit in
+                        coordinator.previewLiveSplit(updatedSplit, for: presetID)
                     },
-                    onCommitSplit: { finalSplit in
-                        coordinator.commitSplit(finalSplit, for: currentPreset.id, applyToWindows: true)
+                    onCommitSplit: { presetID, finalSplit in
+                        coordinator.commitSplit(finalSplit, for: presetID, applyToWindows: true)
                     }
                 )
             }
@@ -812,9 +834,9 @@ struct MenuBarPopoverView: View {
         preset.slots.first(where: { $0.role != role && $0.app?.bundleID == bundleID })?.role
     }
 
-    private func assignRunningApp(_ item: RunningAppItem, to role: SlotRole) {
+    private func assignRunningApp(_ item: RunningAppItem, to role: SlotRole, presetID: UUID) {
         coordinator.assignAppToSlot(
-            presetID: preset.id,
+            presetID: presetID,
             role: role,
             app: item.binding,
             swapExisting: true
@@ -917,12 +939,14 @@ struct MenuBarPopoverView: View {
 
                         ForEach(slotRecs) { rec in
                             RecommendedSlotAppRowView(
+                                presetID: preset.id,
+                                targetRole: role,
                                 item: rec,
                                 otherRole: otherSlotRole(for: rec.binding.bundleID, excluding: role),
-                                onSelect: {
+                                onSelect: { presetID, targetRole in
                                     coordinator.assignAppToSlot(
-                                        presetID: preset.id,
-                                        role: role,
+                                        presetID: presetID,
+                                        role: targetRole,
                                         app: rec.binding,
                                         swapExisting: true
                                     )
@@ -962,11 +986,13 @@ struct MenuBarPopoverView: View {
                     } else {
                         ForEach(items) { item in
                             RunningAppRowView(
+                                presetID: preset.id,
+                                targetRole: role,
                                 item: item,
                                 isCurrent: currentApp?.bundleID == item.bundleID,
                                 otherRole: otherSlotRole(for: item.bundleID, excluding: role),
-                                onSelect: {
-                                    assignRunningApp(item, to: role)
+                                onSelect: { presetID, targetRole in
+                                    assignRunningApp(item, to: targetRole, presetID: presetID)
                                 }
                             )
                         }

@@ -17,14 +17,17 @@ private final class AppPickerRowHoverState: ObservableObject {
 
 /// Isolated leaf row for recommended apps in `AppPickerSheet`.
 private struct AppPickerRecommendedRowView: View {
+    let slotRole: SlotRole
     let item: SlotRecommendationItem
     let isSelected: Bool
-    var onSelect: () -> Void
+    var onSelect: (AppBinding) -> Void
 
     @StateObject private var hoverState = AppPickerRowHoverState()
 
     var body: some View {
-        Button(action: onSelect) {
+        Button {
+            onSelect(item.binding)
+        } label: {
             HStack(spacing: 10) {
                 Image(nsImage: InstalledAppsCatalog.icon(for: item.binding))
                     .resizable()
@@ -190,9 +193,10 @@ struct AppPickerSheet: View {
                     Section {
                         ForEach(visibleRecommendations) { rec in
                             AppPickerRecommendedRowView(
+                                slotRole: slotRole,
                                 item: rec,
                                 isSelected: currentBinding?.bundleID == rec.binding.bundleID,
-                                onSelect: { onSelect(rec.binding) }
+                                onSelect: { binding in onSelect(binding) }
                             )
                         }
                     } header: {

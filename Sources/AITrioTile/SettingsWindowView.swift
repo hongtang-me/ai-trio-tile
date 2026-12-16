@@ -63,12 +63,14 @@ private struct SettingsSplitReadoutView: View {
 }
 
 private struct SettingsFineTuneSlidersView: View {
+    let presetID: UUID
+    let isActivePreset: Bool
     let layoutMode: LayoutMode
     let committedSplit: SplitConfiguration
     let bounds: GeometryEngine.QuadRatioBounds
     @ObservedObject var draftStore: SplitDraftStore
-    var onLivePreviewSplit: (SplitConfiguration) -> Void
-    var onCommitSplit: (SplitConfiguration) -> Void
+    var onLivePreviewSplit: (UUID, Bool, SplitConfiguration) -> Void
+    var onCommitSplit: (UUID, Bool, SplitConfiguration) -> Void
 
     @StateObject private var editTracker = SettingsSliderEditTracker()
 
@@ -80,9 +82,9 @@ private struct SettingsFineTuneSlidersView: View {
         guard updated != activeSplit else { return }
         if editTracker.isEditing {
             draftStore.update(updated)
-            onLivePreviewSplit(updated)
+            onLivePreviewSplit(presetID, isActivePreset, updated)
         } else {
-            onCommitSplit(updated)
+            onCommitSplit(presetID, isActivePreset, updated)
             draftStore.clear()
         }
     }
@@ -90,7 +92,7 @@ private struct SettingsFineTuneSlidersView: View {
     private func handleEditingChanged(_ editing: Bool) {
         editTracker.isEditing = editing
         if !editing, let finalSplit = draftStore.draftSplit {
-            onCommitSplit(finalSplit)
+            onCommitSplit(presetID, isActivePreset, finalSplit)
             draftStore.clear()
         }
     }
@@ -206,22 +208,34 @@ private struct SettingsFineTuneSlidersView: View {
 
 struct SettingsWindowView: View {
     @ObservedObject var coordinator: TilingCoordinator
-    @Binding var initialSlotToEdit: SlotRole?
+    @ObservedObject var windowState: SettingsWindowState
 
     @StateObject private var ui: SettingsUIState
+
+    init(
+        coordinator: TilingCoordinator,
+        windowState: SettingsWindowState,
+        initialTab: SettingsTab = .presets
+    ) {
+        self.coordinator = coordinator
+        self.windowState = windowState
+        self._ui = StateObject(
+            wrappedValue: SettingsUIState(
+                activePresetID: coordinator.config.activePresetID,
+                initialTab: initialTab
+            )
+        )
+    }
 
     init(
         coordinator: TilingCoordinator,
         initialSlotToEdit: Binding<SlotRole?>,
         initialTab: SettingsTab = .presets
     ) {
-        self.coordinator = coordinator
-        self._initialSlotToEdit = initialSlotToEdit
-        self._ui = StateObject(
-            wrappedValue: SettingsUIState(
-                activePresetID: coordinator.config.activePresetID,
-                initialTab: initialTab
-            )
+        self.init(
+            coordinator: coordinator,
+            windowState: SettingsWindowState(initialSlotToEdit: initialSlotToEdit.wrappedValue),
+            initialTab: initialTab
         )
     }
 
@@ -255,10 +269,10 @@ struct SettingsWindowView: View {
                 coordinator.refreshLoginItemStatusAsync()
             }
             ui.selectedPresetID = coordinator.config.activePresetID
-            if let slot = initialSlotToEdit {
+            if let slot = windowState.initialSlotToEdit {
                 ui.selectedTab = .presets
                 ui.pickingSlotRole = slot
-                initialSlotToEdit = nil
+                windowState.initialSlotToEdit = nil
             }
         }
         .onChange(of: ui.selectedPresetID) { _ in
@@ -269,12 +283,12 @@ struct SettingsWindowView: View {
                 coordinator.refreshLoginItemStatusAsync()
             }
         }
-        .onChange(of: initialSlotToEdit) { newSlot in
+        .onChange(of: windowState.initialSlotToEdit) { newSlot in
             if let slot = newSlot {
                 ui.selectedTab = .presets
                 ui.selectedPresetID = coordinator.config.activePresetID
                 ui.pickingSlotRole = slot
-                initialSlotToEdit = nil
+                windowState.initialSlotToEdit = nil
             }
         }
         .sheet(item: $ui.pickingSlotRole) { role in
@@ -292,7 +306,7 @@ struct SettingsWindowView: View {
                         presetID: selectedPreset.id,
                         role: role,
                         app: newBinding,
-                        swapExisting: false
+                        swapExisting: true
                     )
                     ui.pickingSlotRole = nil
                 },
@@ -549,6 +563,7 @@ struct SettingsWindowView: View {
                     isCompact: false,
                     canvasHeight: 260,
                     ratioBounds: bounds,
+                    appliesLiveToWindows: isActive,
                     draftStore: ui.draftStore,
                     onLivePreviewSplit: isActive ? { updatedSplit in
                         coordinator.previewLiveSplit(updatedSplit, for: preset.id)
@@ -570,17 +585,19 @@ struct SettingsWindowView: View {
             GroupBox("分割比例与间距") {
                 VStack(alignment: .leading, spacing: 10) {
                     SettingsFineTuneSlidersView(
+                        presetID: preset.id,
+                        isActivePreset: isActive,
                         layoutMode: preset.layoutMode,
                         committedSplit: activeSplit,
                         bounds: bounds,
                         draftStore: ui.draftStore,
-                        onLivePreviewSplit: { updatedSplit in
-                            if isActive {
-                                coordinator.previewLiveSplit(updatedSplit, for: preset.id)
+                        onLivePreviewSplit: { presetID, active, updatedSplit in
+                            if active {
+                                coordinator.previewLiveSplit(updatedSplit, for: presetID)
                             }
                         },
-                        onCommitSplit: { finalSplit in
-                            coordinator.commitSplit(finalSplit, for: preset.id, applyToWindows: isActive)
+                        onCommitSplit: { presetID, active, finalSplit in
+                            coordinator.commitSplit(finalSplit, for: presetID, applyToWindows: active)
                         }
                     )
 
@@ -699,13 +716,13 @@ struct SettingsWindowView: View {
                     HStack {
                         Text("场景快捷键")
                             .frame(width: 82, alignment: .leading)
+                        let targetPresetID = preset.id
                         HotkeyRecorderView(
+                            scopeID: targetPresetID.uuidString,
                             combo: preset.hotkey,
                             placeholder: "可选：为此场景设专属快捷键",
                             onChange: { combo in
-                                var updated = preset
-                                updated.hotkey = combo
-                                coordinator.updatePreset(updated, reRegisterHotkeys: true)
+                                coordinator.setPresetHotkey(combo, for: targetPresetID)
                             }
                         )
                         Spacer()
@@ -881,6 +898,7 @@ struct SettingsWindowView: View {
                                 .font(.system(size: 13, weight: .medium))
                             Spacer()
                             HotkeyRecorderView(
+                                scopeID: "global",
                                 combo: coordinator.config.globalHotkey,
                                 onChange: { combo in
                                     coordinator.setGlobalHotkey(combo)

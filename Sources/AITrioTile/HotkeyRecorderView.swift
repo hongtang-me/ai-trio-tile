@@ -47,6 +47,7 @@ private final class HotkeyRecorderState: ObservableObject {
 }
 
 struct HotkeyRecorderView: View {
+    let scopeID: String
     let combo: HotkeyCombo?
     let placeholder: String
     var onChange: @MainActor (HotkeyCombo?) -> Void
@@ -54,10 +55,12 @@ struct HotkeyRecorderView: View {
     @StateObject private var recorder = HotkeyRecorderState()
 
     init(
+        scopeID: String = "",
         combo: HotkeyCombo?,
         placeholder: String = "点击录制快捷键",
         onChange: @escaping @MainActor (HotkeyCombo?) -> Void
     ) {
+        self.scopeID = scopeID
         self.combo = combo
         self.placeholder = placeholder
         self.onChange = onChange
@@ -119,6 +122,9 @@ struct HotkeyRecorderView: View {
                 .help("清除快捷键")
                 .accessibilityLabel("清除快捷键")
             }
+        }
+        .onChange(of: scopeID) { _ in
+            recorder.stop()
         }
         .onDisappear {
             recorder.stop()

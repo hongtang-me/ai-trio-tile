@@ -2,8 +2,13 @@ import AITileCore
 import AppKit
 import SwiftUI
 
+@MainActor
 final class SettingsWindowState: ObservableObject {
     @Published var initialSlotToEdit: SlotRole?
+
+    init(initialSlotToEdit: SlotRole? = nil) {
+        self.initialSlotToEdit = initialSlotToEdit
+    }
 }
 
 @MainActor
@@ -222,12 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let binding = Binding<SlotRole?>(
-            get: { [weak self] in self?.settingsState.initialSlotToEdit },
-            set: { [weak self] in self?.settingsState.initialSlotToEdit = $0 }
-        )
-
-        let rootView = SettingsWindowView(coordinator: coordinator, initialSlotToEdit: binding)
+        let rootView = SettingsWindowView(coordinator: coordinator, windowState: settingsState)
         let hosting = NSHostingController(rootView: rootView)
 
         let window = NSWindow(contentViewController: hosting)

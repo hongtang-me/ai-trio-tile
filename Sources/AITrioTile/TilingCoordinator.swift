@@ -511,6 +511,14 @@ final class TilingCoordinator: ObservableObject {
         onActivePresetChanged?(activePreset)
     }
 
+    func setPresetHotkey(_ combo: HotkeyCombo?, for presetID: UUID) {
+        guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
+        guard config.presets[idx].hotkey != combo else { return }
+        config.presets[idx].hotkey = combo
+        persistConfig(immediate: true)
+        applyHotkeys()
+    }
+
     func updatePreset(_ updated: TilePreset, reRegisterHotkeys: Bool = false) {
         guard let idx = config.presets.firstIndex(where: { $0.id == updated.id }) else { return }
         let normalized = updated.normalized()
@@ -600,17 +608,20 @@ final class TilingCoordinator: ObservableObject {
     /// and (when `applyToWindows` is true) immediately snaps the active preset's windows into place.
     func commitSplit(_ split: SplitConfiguration, for presetID: UUID, applyToWindows: Bool = true) {
         guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
+        let previousSplit = config.presets[idx].split
         var candidate = config.presets[idx]
         candidate.split = split.clamped()
         if config.enforceMinSizeBounds && candidate.layoutMode == .quad2x2 {
             let bounds = ratioBounds(for: candidate)
             candidate.split = bounds.clamp(candidate.split)
         }
-        if config.presets[idx].split != candidate.split {
+        if previousSplit != candidate.split {
             config.presets[idx].split = candidate.split
             persistConfig(immediate: false)
         }
-        if config.habitLearningEnabled && candidate.layoutMode == .quad2x2 {
+        let ratioChanged = abs(previousSplit.horizontalRatio - candidate.split.horizontalRatio) >= 0.0005
+            || abs(previousSplit.verticalRatio - candidate.split.verticalRatio) >= 0.0005
+        if config.habitLearningEnabled && candidate.layoutMode == .quad2x2 && ratioChanged {
             let dispKey = HabitEngine.displayKey(for: resolvedDisplay(for: candidate)?.screen)
             habitEngine.recordRatioCommit(
                 mode: candidate.layoutMode,
@@ -1406,10 +1417,12 @@ final class TilingCoordinator: ObservableObject {
             )
         }
 
-        // Hide excluded apps (e.g. hide Gemini when switching to classic 2-column preset)
+        // Hide excluded apps (e.g. hide Gemini when switching to classic 2-column preset),
+        // skipping any app the user explicitly bound to an active slot in this preset.
         if onlyBundleID == nil && !preset.hiddenBundleIDs.isEmpty {
+            let activeBundleIDs = Set(activeAssignments.map(\.1.bundleID))
             var didHideAny = false
-            for hideID in preset.hiddenBundleIDs {
+            for hideID in preset.hiddenBundleIDs where !activeBundleIDs.contains(hideID) {
                 for running in NSRunningApplication.runningApplications(withBundleIdentifier: hideID) {
                     if !running.isHidden {
                         running.hide()

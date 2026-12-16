@@ -418,6 +418,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var raiseTiledWindows: Bool
     public var enforceMinSizeBounds: Bool
     public var liveResizeWhileDragging: Bool
+    public var habitLearningEnabled: Bool
+    public var passiveWindowObservationEnabled: Bool
     public var learnedMinSizes: [String: AppWindowMinSize]
 
     public init(
@@ -433,6 +435,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         raiseTiledWindows: Bool = true,
         enforceMinSizeBounds: Bool = true,
         liveResizeWhileDragging: Bool = false,
+        habitLearningEnabled: Bool = true,
+        passiveWindowObservationEnabled: Bool = true,
         learnedMinSizes: [String: AppWindowMinSize] = [:]
     ) {
         self.schemaVersion = schemaVersion
@@ -447,6 +451,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.raiseTiledWindows = raiseTiledWindows
         self.enforceMinSizeBounds = enforceMinSizeBounds
         self.liveResizeWhileDragging = liveResizeWhileDragging
+        self.habitLearningEnabled = habitLearningEnabled
+        self.passiveWindowObservationEnabled = passiveWindowObservationEnabled
         self.learnedMinSizes = learnedMinSizes
     }
 
@@ -463,6 +469,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case raiseTiledWindows
         case enforceMinSizeBounds
         case liveResizeWhileDragging
+        case habitLearningEnabled
+        case passiveWindowObservationEnabled
         case learnedMinSizes
     }
 
@@ -481,6 +489,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.raiseTiledWindows = try c.decodeIfPresent(Bool.self, forKey: .raiseTiledWindows) ?? true
         self.enforceMinSizeBounds = try c.decodeIfPresent(Bool.self, forKey: .enforceMinSizeBounds) ?? true
         self.liveResizeWhileDragging = try c.decodeIfPresent(Bool.self, forKey: .liveResizeWhileDragging) ?? false
+        self.habitLearningEnabled = try c.decodeIfPresent(Bool.self, forKey: .habitLearningEnabled) ?? true
+        self.passiveWindowObservationEnabled = try c.decodeIfPresent(Bool.self, forKey: .passiveWindowObservationEnabled) ?? true
         self.learnedMinSizes = try c.decodeIfPresent([String: AppWindowMinSize].self, forKey: .learnedMinSizes) ?? [:]
     }
 

@@ -67,6 +67,7 @@ enum InstalledAppsCatalog {
 
     @MainActor private static var iconCache: [String: NSImage] = [:]
     @MainActor private static var resolvedURLCache: [String: CachedURLEntry] = [:]
+    @MainActor private static var bindingCache: [String: AppBinding] = [:]
     @MainActor private static var cachedAppsList: [DiscoveredApp]?
     @MainActor private static var cachedAppsTimestamp: CFAbsoluteTime = 0
     @MainActor private static let fallbackIconImage: NSImage = {
@@ -391,6 +392,7 @@ enum InstalledAppsCatalog {
         if let entry = resolvedURLCache[bundleID], entry.url == nil {
             resolvedURLCache.removeValue(forKey: bundleID)
             iconCache.removeValue(forKey: bundleID)
+            bindingCache.removeValue(forKey: bundleID)
         }
     }
 
@@ -398,6 +400,62 @@ enum InstalledAppsCatalog {
     static func invalidateAppDiscoveryCache() {
         cachedAppsList = nil
         cachedAppsTimestamp = 0
+    }
+
+    /// Fast, zero-disk-scan `AppBinding` resolution for a `bundleID` referenced by `HabitEngine`.
+    /// Checks memory cache, well-known defaults, saved presets, running apps, cached discovery list,
+    /// and memoized LaunchServices URL lookup so Popover rendering stays strictly < 1 ms.
+    @MainActor
+    static func resolveAppBinding(bundleID: String, knownPresets: [TilePreset] = []) -> AppBinding {
+        if let cached = bindingCache[bundleID] {
+            return cached
+        }
+
+        let wellKnown: [AppBinding] = [.douyin, .codex, .antigravity, .orca, .gemini]
+        if let hit = wellKnown.first(where: { $0.bundleID == bundleID }) {
+            bindingCache[bundleID] = hit
+            return hit
+        }
+
+        for preset in knownPresets {
+            for slot in preset.slots {
+                if let app = slot.app, app.bundleID == bundleID {
+                    bindingCache[bundleID] = app
+                    return app
+                }
+            }
+        }
+
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+            let path = running.bundleURL?.path ?? ""
+            let name = friendlyDisplayName(
+                bundleID: bundleID,
+                localizedName: running.localizedName,
+                bundleURL: running.bundleURL
+            )
+            let resolved = AppBinding(label: name, bundleID: bundleID, fallbackPath: path)
+            bindingCache[bundleID] = resolved
+            return resolved
+        }
+
+        if let discovered = cachedAppsList?.first(where: { $0.bundleID == bundleID }) {
+            let binding = discovered.binding
+            bindingCache[bundleID] = binding
+            return binding
+        }
+
+        let probe = AppBinding(label: bundleID, bundleID: bundleID, fallbackPath: "")
+        if let url = cachedResolvedAppURL(for: probe) {
+            let name = friendlyDisplayName(bundleID: bundleID, localizedName: nil, bundleURL: url)
+            let resolved = AppBinding(label: name, bundleID: bundleID, fallbackPath: url.path)
+            bindingCache[bundleID] = resolved
+            return resolved
+        }
+
+        let shortName = bundleID.split(separator: ".").last.map(String.init) ?? bundleID
+        let fallback = AppBinding(label: shortName, bundleID: bundleID, fallbackPath: "")
+        bindingCache[bundleID] = fallback
+        return fallback
     }
 
     @MainActor

@@ -10,8 +10,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-VERSION="${VERSION:-2.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-2}"
+VERSION="${VERSION:-2.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-3}"
 BUNDLE_ID="io.github.hongtang-me.ai-trio-tile"
 APP_DISPLAY_NAME="AI三等分"
 APP_NAME="${APP_DISPLAY_NAME}.app"

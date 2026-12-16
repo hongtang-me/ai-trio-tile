@@ -36,6 +36,160 @@ private final class SliderEditTracker: ObservableObject {
     var isEditing = false
 }
 
+/// Leaf view for a single recommended slot app row so hover redraws ONLY the hovered row.
+private struct RecommendedSlotAppRowView: View {
+    let item: SlotRecommendationItem
+    let otherRole: SlotRole?
+    var onSelect: () -> Void
+
+    @StateObject private var hoverState = RowHoverState()
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                Image(nsImage: InstalledAppsCatalog.icon(for: item.binding))
+                    .resizable()
+                    .frame(width: 20, height: 20)
+
+                HStack(spacing: 4) {
+                    Text(item.binding.label)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if item.isRunning {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                if let otherRole {
+                    Text("在\(otherRole.displayName) · 互换")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                } else {
+                    Text(item.reason)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hoverState.isHovered ? Color.accentColor.opacity(0.10) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if hoverState.isHovered != inside {
+                hoverState.isHovered = inside
+            }
+        }
+    }
+}
+
+/// Compact, Apple HIG contextual recommendation card ("✨ 猜你想要").
+/// Reuses 64×64 pre-downsampled icons with zero `.interpolation(.high)` and zero height animation jitter.
+private struct HabitRecommendationCardView: View {
+    let recommendation: LayoutRecommendation
+    let currentLayoutMode: LayoutMode
+    let slotBindings: [AppBinding]
+    let isTiling: Bool
+    var onApply: () -> Void
+    var onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("猜你想要")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                HStack(spacing: 3) {
+                    ForEach(slotBindings.prefix(4)) { binding in
+                        Image(nsImage: InstalledAppsCatalog.icon(for: binding))
+                            .resizable()
+                            .frame(width: 16, height: 16)
+                    }
+                }
+
+                if recommendation.layoutMode != currentLayoutMode {
+                    Text(recommendation.layoutMode.shortName)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Spacer(minLength: 4)
+
+                Button("一键应用", action: onApply)
+                    .font(.system(size: 11, weight: .medium))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(isTiling)
+
+                Button("忽略", action: onDismiss)
+                    .font(.system(size: 11))
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .help("忽略本次推荐并降低该组合推荐权重")
+            }
+
+            HStack(spacing: 6) {
+                Text(recommendation.reason)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                if let golden = recommendation.goldenRatio {
+                    Text(golden.formattedSummary)
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.accentColor.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
+        )
+    }
+}
+
 /// Leaf view for a single running app row so hover transitions redraw ONLY the hovered row
 /// instead of rebuilding the entire popover or canvas.
 private struct RunningAppRowView: View {
@@ -379,6 +533,24 @@ struct MenuBarPopoverView: View {
 
             presetPickerSection
 
+            if coordinator.config.habitLearningEnabled,
+               ui.editingSlot == nil,
+               let recommendation = coordinator.currentRecommendation {
+                HabitRecommendationCardView(
+                    recommendation: recommendation,
+                    currentLayoutMode: preset.layoutMode,
+                    slotBindings: recommendation.slots.map { coordinator.resolvedBinding(for: $0.bundleID) },
+                    isTiling: coordinator.isTiling,
+                    onApply: {
+                        ui.draftStore.clear()
+                        coordinator.applyRecommendation(recommendation)
+                    },
+                    onDismiss: {
+                        coordinator.dismissRecommendation(recommendation)
+                    }
+                )
+            }
+
             canvasSection
 
             primaryActionSection
@@ -641,18 +813,25 @@ struct MenuBarPopoverView: View {
     }
 
     private func assignRunningApp(_ item: RunningAppItem, to role: SlotRole) {
-        var updated = preset
-        let previousApp = updated.app(for: role)
-        if let existing = updated.slots.first(where: { $0.role != role && $0.app?.bundleID == item.bundleID }) {
-            updated.setApp(previousApp, for: existing.role)
-        }
-        updated.setApp(item.binding, for: role)
-        coordinator.updatePreset(updated)
+        coordinator.assignAppToSlot(
+            presetID: preset.id,
+            role: role,
+            app: item.binding,
+            swapExisting: true
+        )
     }
 
     private func inlineRunningAppPicker(for role: SlotRole) -> some View {
         let currentApp = preset.app(for: role)
-        let items = filteredRunningApps
+        let isSearching = !ui.appSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let slotRecs: [SlotRecommendationItem] = isSearching
+            ? []
+            : coordinator.slotRecommendations(for: preset, role: role, excludingCurrentSlot: true, limit: 3)
+        let recIDs = Set(slotRecs.map(\.id))
+        let items = isSearching
+            ? filteredRunningApps
+            : filteredRunningApps.filter { !recIDs.contains($0.bundleID) }
+        let hasEmptySlots = preset.slots.contains { $0.app == nil }
 
         return VStack(alignment: .leading, spacing: 8) {
             // Header
@@ -720,10 +899,51 @@ struct MenuBarPopoverView: View {
                     .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
             )
 
-            // Scrollable running app list
+            // Scrollable running app list (with optional "猜你想放" Top-3 section)
             ScrollView {
-                LazyVStack(spacing: 2) {
-                    if ui.isLoadingRunningApps && items.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if !slotRecs.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text("猜你想放")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.top, 2)
+                        .padding(.bottom, 2)
+
+                        ForEach(slotRecs) { rec in
+                            RecommendedSlotAppRowView(
+                                item: rec,
+                                otherRole: otherSlotRole(for: rec.binding.bundleID, excluding: role),
+                                onSelect: {
+                                    coordinator.assignAppToSlot(
+                                        presetID: preset.id,
+                                        role: role,
+                                        app: rec.binding,
+                                        swapExisting: true
+                                    )
+                                }
+                            )
+                        }
+
+                        if !items.isEmpty {
+                            Divider()
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+
+                            Text("正在运行")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.bottom, 2)
+                        }
+                    }
+
+                    if ui.isLoadingRunningApps && items.isEmpty && slotRecs.isEmpty {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.small)
@@ -733,7 +953,7 @@ struct MenuBarPopoverView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 24)
-                    } else if items.isEmpty {
+                    } else if items.isEmpty && slotRecs.isEmpty {
                         Text(ui.runningApps.isEmpty ? "当前没有检测到已打开的常规应用" : "没有匹配的已打开应用")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
@@ -754,17 +974,20 @@ struct MenuBarPopoverView: View {
                 }
                 .padding(.vertical, 2)
             }
-            .frame(height: 184)
+            .frame(height: slotRecs.isEmpty ? 184 : 216)
 
             Divider()
 
             // Footer actions
-            HStack {
+            HStack(spacing: 10) {
                 if currentApp != nil {
                     Button("清空此格位") {
-                        var updated = preset
-                        updated.setApp(nil, for: role)
-                        coordinator.updatePreset(updated)
+                        coordinator.assignAppToSlot(
+                            presetID: preset.id,
+                            role: role,
+                            app: nil,
+                            swapExisting: false
+                        )
                     }
                     .font(.system(size: 11))
                     .buttonStyle(.borderless)
@@ -772,6 +995,19 @@ struct MenuBarPopoverView: View {
                 }
 
                 Spacer()
+
+                if coordinator.config.habitLearningEnabled {
+                    Button {
+                        ui.draftStore.clear()
+                        _ = coordinator.applySmartFill(for: preset.id, fillEmptyOnly: hasEmptySlots)
+                    } label: {
+                        Label("智能补位", systemImage: "sparkles")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(Color.accentColor)
+                    .help(hasEmptySlots ? "按常用习惯自动填充空缺格位" : "按当前运行应用与习惯一键优化全部格位")
+                }
 
                 Button("选择未打开的应用…") {
                     ui.editingSlot = nil

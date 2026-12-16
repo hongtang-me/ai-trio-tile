@@ -17,14 +17,20 @@ enum UIPreviewRenderer {
             return 1
         }
 
-        // Use an isolated temporary config store with balanced 50%:50% default presets
-        // so rendering previews never mutates the user's real config.json.
+        // Use isolated temporary config & habit stores with balanced 50%:50% default presets
+        // so rendering previews never mutates the user's real config.json or habits.json.
         let tempConfigURL = dirURL.appendingPathComponent(".preview-config.json")
-        defer { try? FileManager.default.removeItem(at: tempConfigURL) }
+        let tempHabitsURL = dirURL.appendingPathComponent(".preview-habits.json")
+        defer {
+            try? FileManager.default.removeItem(at: tempConfigURL)
+            try? FileManager.default.removeItem(at: tempHabitsURL)
+        }
         let store = ConfigFileStore(fileURL: tempConfigURL)
+        let habitStore = HabitFileStore(fileURL: tempHabitsURL)
         try? store.save(.defaultConfig)
 
-        let coordinator = TilingCoordinator(store: store, registerHotkeys: false)
+        let coordinator = TilingCoordinator(store: store, habitStore: habitStore, registerHotkeys: false)
+        coordinator.injectPreviewHabits(HabitEngine(), runningBundleIDsOverride: nil)
         // Warm installed app cache so AppPickerSheet preview renders populated rows immediately
         _ = InstalledAppsCatalog.discoverApps()
         let previewDisplay = coordinator.activeResolvedDisplay
@@ -307,6 +313,185 @@ enum UIPreviewRenderer {
         } catch {
             fputs("Failed to render popover-trio-dark.png: \(error)\n", stderr)
             allOK = false
+        }
+
+        // MARK: - v2.1 Habit Learning & Smart Recommendation Previews
+
+        coordinator.selectPreset(TilePreset.defaultQuadID)
+        coordinator.resetSplit(for: TilePreset.defaultQuadID)
+        coordinator.injectPreviewState(axTrusted: true, lastReport: sampleReport)
+
+        let previewNow = Date()
+        let previewDispKey = HabitEngine.displayKey(for: previewDisplay?.screen)
+        var habitPreviewEngine = HabitEngine()
+
+        // Seed realistic evening habits: Safari + Codex + Antigravity + Orca with golden ratio 38%:62% · 61%:39%
+        let eveningSlots: [HabitSlotEntry] = [
+            HabitSlotEntry(role: .topLeft, bundleID: "com.apple.Safari"),
+            HabitSlotEntry(role: .topRight, bundleID: AppBinding.codex.bundleID),
+            HabitSlotEntry(role: .bottomLeft, bundleID: AppBinding.antigravity.bundleID),
+            HabitSlotEntry(role: .bottomRight, bundleID: AppBinding.orca.bundleID),
+        ]
+        for dayOffset in [0.1, 1.0, 2.0, 4.0] {
+            let ts = previewNow.addingTimeInterval(-dayOffset * 86_400.0)
+            habitPreviewEngine.recordActiveTile(
+                mode: .quad2x2,
+                slots: eveningSlots,
+                displayKey: previewDispKey,
+                split: SplitConfiguration(horizontalRatio: 0.38, verticalRatio: 0.61),
+                at: ts
+            )
+        }
+        habitPreviewEngine.recordRatioCommit(
+            mode: .quad2x2,
+            slots: eveningSlots,
+            displayKey: previewDispKey,
+            horizontalRatio: 0.38,
+            verticalRatio: 0.61,
+            at: previewNow.addingTimeInterval(-3600)
+        )
+        // Extra golden ratio combo & slot habits so topLeft "猜你想放" has rich Top-3 recommendations
+        let researchSlots: [HabitSlotEntry] = [
+            HabitSlotEntry(role: .topLeft, bundleID: "com.apple.Terminal"),
+            HabitSlotEntry(role: .topRight, bundleID: AppBinding.codex.bundleID),
+            HabitSlotEntry(role: .bottomLeft, bundleID: AppBinding.antigravity.bundleID),
+            HabitSlotEntry(role: .bottomRight, bundleID: AppBinding.orca.bundleID),
+        ]
+        habitPreviewEngine.recordRatioCommit(
+            mode: .quad2x2,
+            slots: researchSlots,
+            displayKey: previewDispKey,
+            horizontalRatio: 0.45,
+            verticalRatio: 0.55,
+            at: previewNow.addingTimeInterval(-7200)
+        )
+        habitPreviewEngine.recordSlotAssign(
+            mode: .quad2x2,
+            role: .topLeft,
+            bundleID: "com.apple.Safari",
+            displayKey: previewDispKey,
+            at: previewNow.addingTimeInterval(-1200),
+            weight: 1.4
+        )
+        habitPreviewEngine.recordSlotAssign(
+            mode: .quad2x2,
+            role: .topLeft,
+            bundleID: "com.apple.Terminal",
+            displayKey: previewDispKey,
+            at: previewNow.addingTimeInterval(-5.0 * 86_400.0),
+            weight: 1.2
+        )
+        habitPreviewEngine.recordSlotAssign(
+            mode: .quad2x2,
+            role: .topLeft,
+            bundleID: "com.apple.Notes",
+            displayKey: "OTHER-DISPLAY",
+            at: previewNow.addingTimeInterval(-8.0 * 86_400.0),
+            weight: 0.75
+        )
+
+        let previewRunning: Set<String> = [
+            "com.apple.Safari",
+            "com.apple.Terminal",
+            "com.apple.Notes",
+            AppBinding.codex.bundleID,
+            AppBinding.antigravity.bundleID,
+            AppBinding.orca.bundleID,
+            AppBinding.douyin.bundleID,
+        ]
+        coordinator.injectPreviewHabits(
+            habitPreviewEngine,
+            runningBundleIDsOverride: previewRunning,
+            referenceDate: previewNow
+        )
+
+        let v21Jobs: [(name: String, appearance: NSAppearance.Name, fixedSize: NSSize?, popoverCard: Bool, makeView: () -> AnyView)] = [
+            (
+                "popover-v21-recommend-dark.png",
+                .darkAqua,
+                nil,
+                true,
+                {
+                    AnyView(
+                        MenuBarPopoverView(
+                            coordinator: coordinator,
+                            initialShowFineTune: false,
+                            onOpenSettings: { _ in },
+                            onQuit: {}
+                        )
+                    )
+                }
+            ),
+            (
+                "popover-v21-slot-recommend-dark.png",
+                .darkAqua,
+                nil,
+                true,
+                {
+                    AnyView(
+                        MenuBarPopoverView(
+                            coordinator: coordinator,
+                            initialEditingSlot: .topLeft,
+                            onOpenSettings: { _ in },
+                            onQuit: {}
+                        )
+                    )
+                }
+            ),
+            (
+                "app-picker-v21-recommend-dark.png",
+                .darkAqua,
+                NSSize(width: 460, height: 480),
+                false,
+                {
+                    AnyView(
+                        AppPickerSheet(
+                            slotRole: .topLeft,
+                            currentBinding: .douyin,
+                            recommendations: coordinator.slotRecommendations(
+                                for: coordinator.activePreset,
+                                role: .topLeft,
+                                excludingCurrentSlot: true,
+                                limit: 3
+                            ),
+                            onSelect: { _ in },
+                            onCancel: {}
+                        )
+                    )
+                }
+            ),
+            (
+                "settings-v21-habits-dark.png",
+                .darkAqua,
+                NSSize(width: 860, height: 840),
+                false,
+                {
+                    AnyView(
+                        SettingsWindowView(
+                            coordinator: coordinator,
+                            initialSlotToEdit: .constant(nil),
+                            initialTab: .automation
+                        )
+                    )
+                }
+            ),
+        ]
+
+        for job in v21Jobs {
+            let outputURL = dirURL.appendingPathComponent(job.name)
+            do {
+                let measured = try renderView(
+                    job.makeView(),
+                    fixedSize: job.fixedSize,
+                    appearanceName: job.appearance,
+                    popoverCard: job.popoverCard,
+                    to: outputURL
+                )
+                print("Rendered \(outputURL.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
+            } catch {
+                fputs("Failed to render \(job.name): \(error)\n", stderr)
+                allOK = false
+            }
         }
 
         return allOK ? 0 : 1

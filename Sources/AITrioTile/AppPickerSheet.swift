@@ -10,13 +10,110 @@ private final class AppPickerModel: ObservableObject {
     @Published var isLoading = false
 }
 
+@MainActor
+private final class AppPickerRowHoverState: ObservableObject {
+    @Published var isHovered = false
+}
+
+/// Isolated leaf row for recommended apps in `AppPickerSheet`.
+private struct AppPickerRecommendedRowView: View {
+    let item: SlotRecommendationItem
+    let isSelected: Bool
+    var onSelect: () -> Void
+
+    @StateObject private var hoverState = AppPickerRowHoverState()
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 10) {
+                Image(nsImage: InstalledAppsCatalog.icon(for: item.binding))
+                    .resizable()
+                    .frame(width: 26, height: 26)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(item.binding.label)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                        if item.isRunning {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                    Text(item.binding.bundleID)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 8)
+
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    Text(item.reason)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hoverState.isHovered ? Color.accentColor.opacity(0.08) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if hoverState.isHovered != inside {
+                hoverState.isHovered = inside
+            }
+        }
+    }
+}
+
 struct AppPickerSheet: View {
     let slotRole: SlotRole
     let currentBinding: AppBinding?
+    let recommendations: [SlotRecommendationItem]
     var onSelect: (AppBinding?) -> Void
     var onCancel: () -> Void
 
     @StateObject private var model = AppPickerModel()
+
+    init(
+        slotRole: SlotRole,
+        currentBinding: AppBinding?,
+        recommendations: [SlotRecommendationItem] = [],
+        onSelect: @escaping (AppBinding?) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.slotRole = slotRole
+        self.currentBinding = currentBinding
+        self.recommendations = recommendations
+        self.onSelect = onSelect
+        self.onCancel = onCancel
+    }
+
+    private var isSearching: Bool {
+        !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var visibleRecommendations: [SlotRecommendationItem] {
+        isSearching ? [] : recommendations
+    }
+
+    private var recommendedBundleIDs: Set<String> {
+        Set(visibleRecommendations.map(\.id))
+    }
 
     private var filteredApps: [DiscoveredApp] {
         let query = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -29,11 +126,13 @@ struct AppPickerSheet: View {
     }
 
     private var runningApps: [DiscoveredApp] {
-        filteredApps.filter(\.isRunning)
+        let excluded = recommendedBundleIDs
+        return filteredApps.filter { $0.isRunning && !excluded.contains($0.bundleID) }
     }
 
     private var installedApps: [DiscoveredApp] {
-        filteredApps.filter { !$0.isRunning }
+        let excluded = recommendedBundleIDs
+        return filteredApps.filter { !$0.isRunning && !excluded.contains($0.bundleID) }
     }
 
     var body: some View {
@@ -87,6 +186,25 @@ struct AppPickerSheet: View {
 
             // List
             List {
+                if !visibleRecommendations.isEmpty {
+                    Section {
+                        ForEach(visibleRecommendations) { rec in
+                            AppPickerRecommendedRowView(
+                                item: rec,
+                                isSelected: currentBinding?.bundleID == rec.binding.bundleID,
+                                onSelect: { onSelect(rec.binding) }
+                            )
+                        }
+                    } header: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text("猜你想放")
+                        }
+                    }
+                }
+
                 if model.isLoading && model.discoveredApps.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView()
@@ -111,7 +229,7 @@ struct AppPickerSheet: View {
                             }
                         }
                     }
-                    if runningApps.isEmpty && installedApps.isEmpty {
+                    if visibleRecommendations.isEmpty && runningApps.isEmpty && installedApps.isEmpty {
                         Text("没有找到匹配的应用")
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .center)

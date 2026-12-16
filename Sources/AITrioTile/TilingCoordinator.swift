@@ -3,6 +3,14 @@ import AppKit
 import Combine
 import Foundation
 
+struct SlotRecommendationItem: Identifiable, Hashable, Sendable {
+    var id: String { binding.bundleID }
+    let binding: AppBinding
+    let reason: String
+    let isRunning: Bool
+    let confidence: Double
+}
+
 @MainActor
 final class TilingCoordinator: ObservableObject {
     @Published var config: AppConfig
@@ -16,9 +24,20 @@ final class TilingCoordinator: ObservableObject {
     @Published private(set) var loginItemStatusText: String = ""
     @Published private(set) var runningBundleIDs: Set<String> = []
     @Published private(set) var statusBannerMessage: String?
+    @Published private(set) var currentRecommendation: LayoutRecommendation?
+    @Published private(set) var habitSampleCount: Int = 0
+    @Published private(set) var habitGoldenRatioCount: Int = 0
 
     let store: ConfigFileStore
+    let habitStore: HabitFileStore
     let hotkeyManager: GlobalHotkeyManager
+
+    private struct AcceptedRecommendationContext {
+        let recommendation: LayoutRecommendation
+        let previousPresetID: UUID
+        let acceptedAt: Date
+        let displayKey: String
+    }
 
     private let tilingQueue = DispatchQueue(label: "io.github.hongtang-me.ai-trio-tile.tiling", qos: .userInitiated)
     private let persistQueue = DispatchQueue(label: "io.github.hongtang-me.ai-trio-tile.persist", qos: .utility)
@@ -28,12 +47,24 @@ final class TilingCoordinator: ObservableObject {
     private var lastTopologySignature: String = ""
     private var axPollTimer: Timer?
     private var saveWorkItem: DispatchWorkItem?
+    private var habitSaveWorkItem: DispatchWorkItem?
+    private var passiveObserveWorkItem: DispatchWorkItem?
+    private var lastPassiveObservationTime: CFAbsoluteTime = 0
+    private var lastActiveTileTime: CFAbsoluteTime = 0
     private var lockedPreviewAXTrusted: Bool?
+    private var habitEngine = HabitEngine()
+    private var habitsLoadedFromDisk = false
+    private var lastAcceptedRecommendation: AcceptedRecommendationContext?
 
     var onActivePresetChanged: ((TilePreset) -> Void)?
 
-    init(store: ConfigFileStore = ConfigFileStore(), registerHotkeys: Bool = true) {
+    init(
+        store: ConfigFileStore = ConfigFileStore(),
+        habitStore: HabitFileStore = HabitFileStore(),
+        registerHotkeys: Bool = true
+    ) {
         self.store = store
+        self.habitStore = habitStore
         self.hotkeyManager = GlobalHotkeyManager()
         let loaded = store.load()
         self.config = loaded.config
@@ -42,6 +73,24 @@ final class TilingCoordinator: ObservableObject {
 
         refreshLightweightState()
         lastTopologySignature = DisplayResolver.topologySignature(for: screens)
+
+        // Load habits.json strictly off the main thread so startup & status bar init stay 0 ms I/O
+        let habitStoreRef = habitStore
+        persistQueue.async { [weak self] in
+            let loadedSnapshot = habitStoreRef.load()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, !self.habitsLoadedFromDisk else { return }
+                    self.habitsLoadedFromDisk = true
+                    var merged = HabitEngine(snapshot: loadedSnapshot)
+                    for earlyEvent in self.habitEngine.events {
+                        merged.recordEvent(earlyEvent)
+                    }
+                    self.habitEngine = merged
+                    self.syncHabitDerivedState()
+                }
+            }
+        }
 
         if registerHotkeys {
             applyHotkeys()
@@ -57,6 +106,10 @@ final class TilingCoordinator: ObservableObject {
         screenChangeWorkItem = nil
         saveWorkItem?.cancel()
         saveWorkItem = nil
+        habitSaveWorkItem?.cancel()
+        habitSaveWorkItem = nil
+        passiveObserveWorkItem?.cancel()
+        passiveObserveWorkItem = nil
         for item in appLaunchWorkItems.values {
             item.cancel()
         }
@@ -64,7 +117,16 @@ final class TilingCoordinator: ObservableObject {
 
         let finalSnapshot = config
         let storeRef = store
-        Self.flushPersistSynchronously(snapshot: finalSnapshot, to: storeRef, on: persistQueue)
+        let finalHabits = habitEngine.snapshot
+        let habitStoreRef = habitStore
+        let shouldFlushHabits = habitsLoadedFromDisk || !finalHabits.events.isEmpty
+        Self.flushPersistSynchronously(
+            snapshot: finalSnapshot,
+            to: storeRef,
+            habitsSnapshot: shouldFlushHabits ? finalHabits : nil,
+            to: habitStoreRef,
+            on: persistQueue
+        )
         hotkeyManager.unregisterAll()
     }
 
@@ -135,6 +197,7 @@ final class TilingCoordinator: ObservableObject {
             stageManagerEnabled = newStage
         }
         refreshRunningApps()
+        refreshHabitRecommendation()
 
         if axTrusted {
             axPollTimer?.invalidate()
@@ -178,6 +241,19 @@ final class TilingCoordinator: ObservableObject {
         }
     }
 
+    func injectPreviewHabits(
+        _ engine: HabitEngine,
+        runningBundleIDsOverride: Set<String>? = nil,
+        referenceDate: Date = Date()
+    ) {
+        self.habitsLoadedFromDisk = true
+        self.habitEngine = engine
+        if let override = runningBundleIDsOverride {
+            self.runningBundleIDs = override
+        }
+        syncHabitDerivedState(now: referenceDate)
+    }
+
     func refreshRunningApps() {
         let ids = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         if runningBundleIDs != ids {
@@ -219,13 +295,27 @@ final class TilingCoordinator: ObservableObject {
         }
     }
 
+    private nonisolated static func makeHabitPersistWorkItem(
+        snapshot: HabitSnapshot,
+        store: HabitFileStore
+    ) -> DispatchWorkItem {
+        DispatchWorkItem {
+            try? store.save(snapshot)
+        }
+    }
+
     private nonisolated static func flushPersistSynchronously(
         snapshot: AppConfig,
         to store: ConfigFileStore,
+        habitsSnapshot: HabitSnapshot?,
+        to habitStore: HabitFileStore,
         on queue: DispatchQueue
     ) {
         queue.sync {
             try? store.save(snapshot)
+            if let habitsSnapshot {
+                try? habitStore.save(habitsSnapshot)
+            }
         }
     }
 
@@ -241,6 +331,20 @@ final class TilingCoordinator: ObservableObject {
         } else {
             saveWorkItem = item
             persistQueue.asyncAfter(deadline: .now() + 0.25, execute: item)
+        }
+    }
+
+    /// Persists an immutable value snapshot of `habits.json` strictly off the main thread on `persistQueue`.
+    func persistHabits(immediate: Bool = false) {
+        habitSaveWorkItem?.cancel()
+        habitSaveWorkItem = nil
+
+        let item = Self.makeHabitPersistWorkItem(snapshot: habitEngine.snapshot, store: habitStore)
+        if immediate {
+            persistQueue.async(execute: item)
+        } else {
+            habitSaveWorkItem = item
+            persistQueue.asyncAfter(deadline: .now() + 0.35, execute: item)
         }
     }
 
@@ -314,9 +418,35 @@ final class TilingCoordinator: ObservableObject {
     func selectPreset(_ id: UUID) {
         guard config.activePresetID != id,
               config.presets.contains(where: { $0.id == id }) else { return }
+
+        // Detect quick undo / switch-back within 60s of accepting a recommendation
+        if config.habitLearningEnabled,
+           let ctx = lastAcceptedRecommendation,
+           Date().timeIntervalSince(ctx.acceptedAt) <= 60.0,
+           id == ctx.previousPresetID {
+            habitEngine.recordRecommendationRejected(
+                mode: ctx.recommendation.layoutMode,
+                slots: ctx.recommendation.slots,
+                displayKey: ctx.displayKey,
+                weight: -0.55
+            )
+            if let restoredPreset = config.presets.first(where: { $0.id == id }) {
+                habitEngine.recordActiveTile(
+                    mode: restoredPreset.layoutMode,
+                    slots: HabitEngine.slotEntries(from: restoredPreset.slots),
+                    displayKey: ctx.displayKey,
+                    split: restoredPreset.split,
+                    weight: 0.50
+                )
+            }
+            lastAcceptedRecommendation = nil
+            persistHabits(immediate: false)
+        }
+
         config.activePresetID = id
         persistConfig(immediate: true)
         onActivePresetChanged?(activePreset)
+        syncHabitDerivedState()
     }
 
     @discardableResult
@@ -394,6 +524,59 @@ final class TilingCoordinator: ObservableObject {
         }
         if updated.id == config.activePresetID {
             onActivePresetChanged?(config.presets[idx])
+            refreshHabitRecommendation()
+        }
+    }
+
+    /// Assigns an app to a slot (optionally swapping with any sibling slot already holding that app)
+    /// and records positive/negative habit feedback without blocking the UI thread.
+    func assignAppToSlot(
+        presetID: UUID,
+        role: SlotRole,
+        app: AppBinding?,
+        swapExisting: Bool = true
+    ) {
+        guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
+        var updated = config.presets[idx]
+        let previousApp = updated.app(for: role)
+        if swapExisting, let app,
+           let existing = updated.slots.first(where: { $0.role != role && $0.app?.bundleID == app.bundleID }) {
+            updated.setApp(previousApp, for: existing.role)
+        }
+        updated.setApp(app, for: role)
+        updatePreset(updated)
+
+        guard config.habitLearningEnabled else { return }
+        let dispKey = HabitEngine.displayKey(for: resolvedDisplay(for: updated)?.screen)
+        let now = Date()
+
+        // If user replaced a slot within 60s of accepting a recommendation, record targeted feedback
+        if let ctx = lastAcceptedRecommendation,
+           now.timeIntervalSince(ctx.acceptedAt) <= 60.0,
+           presetID == config.activePresetID,
+           let recSlot = ctx.recommendation.slots.first(where: { $0.role == role }),
+           recSlot.bundleID == previousApp?.bundleID,
+           recSlot.bundleID != app?.bundleID {
+            habitEngine.recordSlotOverrideFeedback(
+                mode: updated.layoutMode,
+                role: role,
+                rejectedBundleID: recSlot.bundleID,
+                chosenBundleID: app?.bundleID,
+                displayKey: dispKey,
+                at: now
+            )
+            persistHabits(immediate: false)
+            syncHabitDerivedState(now: now)
+        } else if let app {
+            habitEngine.recordSlotAssign(
+                mode: updated.layoutMode,
+                role: role,
+                bundleID: app.bundleID,
+                displayKey: dispKey,
+                at: now
+            )
+            persistHabits(immediate: false)
+            syncHabitDerivedState(now: now)
         }
     }
 
@@ -427,6 +610,18 @@ final class TilingCoordinator: ObservableObject {
             config.presets[idx].split = candidate.split
             persistConfig(immediate: false)
         }
+        if config.habitLearningEnabled && candidate.layoutMode == .quad2x2 {
+            let dispKey = HabitEngine.displayKey(for: resolvedDisplay(for: candidate)?.screen)
+            habitEngine.recordRatioCommit(
+                mode: candidate.layoutMode,
+                slots: HabitEngine.slotEntries(from: candidate.slots),
+                displayKey: dispKey,
+                horizontalRatio: candidate.split.horizontalRatio,
+                verticalRatio: candidate.split.verticalRatio
+            )
+            persistHabits(immediate: false)
+            syncHabitDerivedState()
+        }
         if applyToWindows {
             applyLiveSplit(for: config.presets[idx], splitOverride: candidate.split, settle: true)
         }
@@ -459,6 +654,18 @@ final class TilingCoordinator: ObservableObject {
         if config.presets[idx].split != candidate.split {
             config.presets[idx].split = candidate.split
             persistConfig(immediate: false)
+            if config.habitLearningEnabled && candidate.layoutMode == .quad2x2 {
+                let dispKey = HabitEngine.displayKey(for: resolvedDisplay(for: candidate)?.screen)
+                habitEngine.recordRatioCommit(
+                    mode: candidate.layoutMode,
+                    slots: HabitEngine.slotEntries(from: candidate.slots),
+                    displayKey: dispKey,
+                    horizontalRatio: candidate.split.horizontalRatio,
+                    verticalRatio: candidate.split.verticalRatio
+                )
+                persistHabits(immediate: false)
+                syncHabitDerivedState()
+            }
         }
         if liveApply {
             applyLiveSplit(for: config.presets[idx], splitOverride: candidate.split, settle: true)
@@ -530,6 +737,7 @@ final class TilingCoordinator: ObservableObject {
         persistConfig(immediate: true)
         applyHotkeys()
         onActivePresetChanged?(activePreset)
+        refreshHabitRecommendation()
     }
 
     // MARK: - Display Change & App Launch Automation
@@ -542,6 +750,7 @@ final class TilingCoordinator: ObservableObject {
         let newSignature = DisplayResolver.topologySignature(for: screens)
         guard newSignature != lastTopologySignature else { return }
         lastTopologySignature = newSignature
+        refreshHabitRecommendation()
 
         guard config.autoTileOnDisplayChange else { return }
         let newTrusted = AccessibilityEngine.isTrusted(prompt: false)
@@ -556,7 +765,7 @@ final class TilingCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.config.autoTileOnDisplayChange else { return }
                 // Non-intrusive re-tile on display change: only tile already running windows, never auto-launch closed apps
-                self.tileActivePreset(allowAutoLaunch: false)
+                self.tileActivePreset(allowAutoLaunch: false, recordHabitEvent: false)
             }
         }
         screenChangeWorkItem = work
@@ -566,6 +775,7 @@ final class TilingCoordinator: ObservableObject {
     func handleApplicationLaunched(bundleID: String) {
         InstalledAppsCatalog.invalidateMissingEntry(for: bundleID)
         refreshRunningApps()
+        refreshHabitRecommendation()
         guard config.autoTileOnAppLaunch else { return }
         guard activePreset.slots.contains(where: { $0.app?.bundleID == bundleID }) else { return }
         let newTrusted = AccessibilityEngine.isTrusted(prompt: false)
@@ -592,6 +802,350 @@ final class TilingCoordinator: ObservableObject {
 
     func handleApplicationTerminated() {
         refreshRunningApps()
+        refreshHabitRecommendation()
+    }
+
+    // MARK: - Local Habit Learning, Recommendations & Low-Overhead Passive Observation
+
+    func setHabitLearningEnabled(_ enabled: Bool) {
+        guard config.habitLearningEnabled != enabled else { return }
+        config.habitLearningEnabled = enabled
+        if !enabled {
+            passiveObserveWorkItem?.cancel()
+            passiveObserveWorkItem = nil
+        }
+        persistConfig(immediate: true)
+        syncHabitDerivedState()
+    }
+
+    func setPassiveWindowObservationEnabled(_ enabled: Bool) {
+        guard config.passiveWindowObservationEnabled != enabled else { return }
+        config.passiveWindowObservationEnabled = enabled
+        if !enabled {
+            passiveObserveWorkItem?.cancel()
+            passiveObserveWorkItem = nil
+        }
+        persistConfig(immediate: true)
+    }
+
+    func clearHabitData() {
+        habitSaveWorkItem?.cancel()
+        habitSaveWorkItem = nil
+        passiveObserveWorkItem?.cancel()
+        passiveObserveWorkItem = nil
+        lastAcceptedRecommendation = nil
+        habitEngine.clearAll()
+
+        let storeRef = habitStore
+        persistQueue.async {
+            try? storeRef.clear()
+        }
+        syncHabitDerivedState()
+    }
+
+    func syncHabitDerivedState(now: Date = Date()) {
+        let count = habitEngine.sampleCount
+        if habitSampleCount != count {
+            habitSampleCount = count
+        }
+        let gCount = habitEngine.goldenRatioComboCount(now: now)
+        if habitGoldenRatioCount != gCount {
+            habitGoldenRatioCount = gCount
+        }
+        refreshHabitRecommendation(now: now)
+    }
+
+    func refreshHabitRecommendation(now: Date = Date()) {
+        guard config.habitLearningEnabled else {
+            if currentRecommendation != nil {
+                currentRecommendation = nil
+            }
+            return
+        }
+        let disp = activeResolvedDisplay
+        let dispKey = HabitEngine.displayKey(for: disp?.screen)
+        let dispName = disp?.screen.name
+        let bucket = TimeBucket.from(date: now)
+
+        let nextRec = habitEngine.recommendLayout(
+            runningBundleIDs: runningBundleIDs,
+            displayKey: dispKey,
+            displayName: dispName,
+            timeBucket: bucket,
+            currentPreset: activePreset,
+            priorPresets: config.presets,
+            now: now
+        )
+        if currentRecommendation != nextRec {
+            currentRecommendation = nextRec
+            if let rec = nextRec {
+                for entry in rec.slots {
+                    let binding = InstalledAppsCatalog.resolveAppBinding(
+                        bundleID: entry.bundleID,
+                        knownPresets: config.presets
+                    )
+                    _ = InstalledAppsCatalog.icon(for: binding)
+                }
+            }
+        }
+    }
+
+    func resolvedBinding(for bundleID: String) -> AppBinding {
+        InstalledAppsCatalog.resolveAppBinding(bundleID: bundleID, knownPresets: config.presets)
+    }
+
+    /// Top-3 smart recommendations for a single slot, excluding apps occupied in other slots
+    /// (and optionally excluding the slot's current app when replacing an already-bound slot).
+    func slotRecommendations(
+        for preset: TilePreset,
+        role: SlotRole,
+        excludingCurrentSlot: Bool = true,
+        limit: Int = 3
+    ) -> [SlotRecommendationItem] {
+        guard config.habitLearningEnabled else { return [] }
+        var excluded = Set<String>()
+        for slot in preset.slots {
+            guard let bid = slot.app?.bundleID, !bid.isEmpty else { continue }
+            if slot.role != role || excludingCurrentSlot {
+                excluded.insert(bid)
+            }
+        }
+
+        let dispKey = HabitEngine.displayKey(for: resolvedDisplay(for: preset)?.screen)
+        let recs = habitEngine.recommendAppsForSlot(
+            mode: preset.layoutMode,
+            slot: role,
+            displayKey: dispKey,
+            timeBucket: TimeBucket.from(),
+            runningBundleIDs: runningBundleIDs,
+            excludingBundleIDs: excluded,
+            priorPresets: config.presets,
+            limit: limit
+        )
+        return recs.map { rec in
+            SlotRecommendationItem(
+                binding: resolvedBinding(for: rec.bundleID),
+                reason: rec.reason,
+                isRunning: rec.isRunning,
+                confidence: rec.confidence
+            )
+        }
+    }
+
+    /// One-click optimal duplicate-free slot assignment ("智能补位") for `presetID`.
+    @discardableResult
+    func applySmartFill(for presetID: UUID, fillEmptyOnly: Bool = true) -> Bool {
+        guard config.habitLearningEnabled,
+              let idx = config.presets.firstIndex(where: { $0.id == presetID }) else {
+            return false
+        }
+        var preset = config.presets[idx]
+        let dispKey = HabitEngine.displayKey(for: resolvedDisplay(for: preset)?.screen)
+        let result = habitEngine.smartFillSlots(
+            mode: preset.layoutMode,
+            currentSlots: preset.slots,
+            runningBundleIDs: runningBundleIDs,
+            displayKey: dispKey,
+            timeBucket: TimeBucket.from(),
+            priorPresets: config.presets,
+            fillEmptyOnly: fillEmptyOnly
+        )
+        guard !result.filledRoles.isEmpty else { return false }
+
+        for role in result.filledRoles {
+            if let bid = result.assignments[role] {
+                preset.setApp(resolvedBinding(for: bid), for: role)
+            }
+        }
+        if preset.layoutMode == .quad2x2, let golden = result.goldenRatio {
+            var split = preset.split
+            split.horizontalRatio = golden.horizontalRatio
+            split.verticalRatio = golden.verticalRatio
+            if config.enforceMinSizeBounds {
+                split = ratioBounds(for: preset).clamp(split)
+            }
+            preset.split = split
+        }
+
+        updatePreset(preset)
+        syncHabitDerivedState()
+        return true
+    }
+
+    /// Applies a "✨ 猜你想要" layout recommendation, records positive feedback, and tiles immediately.
+    func applyRecommendation(_ recommendation: LayoutRecommendation) {
+        let previousPresetID = config.activePresetID
+        let targetPresetID: UUID
+
+        if let matchID = recommendation.matchingPresetID,
+           let idx = config.presets.firstIndex(where: { $0.id == matchID }) {
+            targetPresetID = matchID
+            var updated = config.presets[idx]
+            if updated.layoutMode == .quad2x2, let golden = recommendation.goldenRatio {
+                var split = updated.split
+                split.horizontalRatio = golden.horizontalRatio
+                split.verticalRatio = golden.verticalRatio
+                if config.enforceMinSizeBounds {
+                    split = ratioBounds(for: updated).clamp(split)
+                }
+                updated.split = split
+            }
+            config.presets[idx] = updated.normalized()
+            config.activePresetID = matchID
+        } else {
+            // Preserve other mode presets by targeting the active preset if mode matches,
+            // or switching to the first preset of `recommendation.layoutMode`.
+            let idx: Int
+            if activePreset.layoutMode == recommendation.layoutMode,
+               let activeIdx = config.presets.firstIndex(where: { $0.id == config.activePresetID }) {
+                idx = activeIdx
+            } else if let modeIdx = config.presets.firstIndex(where: { $0.layoutMode == recommendation.layoutMode }) {
+                idx = modeIdx
+            } else {
+                idx = 0
+            }
+            var updated = config.presets[idx]
+            if updated.layoutMode != recommendation.layoutMode {
+                updated.switchLayoutMode(to: recommendation.layoutMode)
+            }
+            let byRole = Dictionary(uniqueKeysWithValues: recommendation.slots.map { ($0.role, $0.bundleID) })
+            updated.slots = recommendation.layoutMode.orderedRoles.map { role in
+                SlotAssignment(role: role, app: byRole[role].map { resolvedBinding(for: $0) })
+            }
+            if updated.layoutMode == .quad2x2, let golden = recommendation.goldenRatio {
+                var split = updated.split
+                split.horizontalRatio = golden.horizontalRatio
+                split.verticalRatio = golden.verticalRatio
+                if config.enforceMinSizeBounds {
+                    split = ratioBounds(for: updated).clamp(split)
+                }
+                updated.split = split
+            }
+            config.presets[idx] = updated.normalized()
+            targetPresetID = updated.id
+            config.activePresetID = targetPresetID
+        }
+
+        let dispKey = HabitEngine.displayKey(for: activeResolvedDisplay?.screen)
+        let now = Date()
+        if config.habitLearningEnabled {
+            habitEngine.recordRecommendationAccepted(recommendation, displayKey: dispKey, at: now)
+            lastAcceptedRecommendation = AcceptedRecommendationContext(
+                recommendation: recommendation,
+                previousPresetID: previousPresetID,
+                acceptedAt: now,
+                displayKey: dispKey
+            )
+            persistHabits(immediate: false)
+        }
+
+        persistConfig(immediate: true)
+        onActivePresetChanged?(activePreset)
+        syncHabitDerivedState(now: now)
+        tileActivePreset(recordHabitEvent: false)
+    }
+
+    /// Dismisses the current recommendation and records mild negative feedback.
+    func dismissRecommendation(_ recommendation: LayoutRecommendation) {
+        let dispKey = HabitEngine.displayKey(for: activeResolvedDisplay?.screen)
+        let now = Date()
+        habitEngine.recordRecommendationRejected(
+            mode: recommendation.layoutMode,
+            slots: recommendation.slots,
+            displayKey: dispKey,
+            at: now,
+            weight: -0.65
+        )
+        persistHabits(immediate: false)
+        syncHabitDerivedState(now: now)
+    }
+
+    /// Event-driven, strictly throttled passive window observer triggered by `didActivateApplicationNotification`.
+    /// Debounces 3s after app activation and enforces >= 30s cooldown; inspects only AX window geometry
+    /// off the main thread on `tilingQueue` (never reads window titles or private content).
+    func handleApplicationActivated(bundleID: String, pid: pid_t) {
+        guard config.habitLearningEnabled,
+              config.passiveWindowObservationEnabled,
+              axTrusted,
+              !isTiling,
+              !bundleID.isEmpty,
+              bundleID != Bundle.main.bundleIdentifier else {
+            return
+        }
+
+        let nowMono = CFAbsoluteTimeGetCurrent()
+        guard nowMono - lastPassiveObservationTime >= 30.0 else { return }
+        guard nowMono - lastActiveTileTime >= 15.0 else { return }
+
+        passiveObserveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.config.habitLearningEnabled,
+                      self.config.passiveWindowObservationEnabled,
+                      self.axTrusted,
+                      !self.isTiling else { return }
+
+                let checkMono = CFAbsoluteTimeGetCurrent()
+                guard checkMono - self.lastPassiveObservationTime >= 30.0,
+                      checkMono - self.lastActiveTileTime >= 15.0 else { return }
+
+                let screensSnapshot = self.screens
+                guard !screensSnapshot.isEmpty else { return }
+                let primaryMaxY = DisplayResolver.primaryScreenMaxY(in: screensSnapshot)
+
+                self.tilingQueue.async { [weak self] in
+                    guard let running = NSRunningApplication(processIdentifier: pid),
+                          running.isActive,
+                          running.activationPolicy == .regular,
+                          running.bundleIdentifier == bundleID,
+                          let win = AccessibilityEngine.bestStandardWindow(for: running),
+                          let frame = AccessibilityEngine.axFrame(win) else {
+                        return
+                    }
+
+                    let center = CGPoint(x: frame.midX, y: frame.midY)
+                    var matchedScreen: ScreenDescriptor?
+                    var matchedAXVisible: CGRect = .zero
+                    for s in screensSnapshot {
+                        let axRect = GeometryEngine.appKitToAX(rect: s.visibleFrameAppKit, primaryScreenMaxY: primaryMaxY)
+                        if axRect.contains(center) {
+                            matchedScreen = s
+                            matchedAXVisible = axRect
+                            break
+                        }
+                    }
+
+                    guard let screen = matchedScreen,
+                          let classified = HabitEngine.classifyWindowSlot(windowFrame: frame, in: matchedAXVisible) else {
+                        return
+                    }
+                    let dispKey = HabitEngine.displayKey(for: screen)
+
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self,
+                                  self.config.habitLearningEnabled,
+                                  self.config.passiveWindowObservationEnabled else { return }
+                            self.lastPassiveObservationTime = CFAbsoluteTimeGetCurrent()
+                            self.habitEngine.recordPassiveObservation(
+                                mode: classified.mode,
+                                role: classified.role,
+                                bundleID: bundleID,
+                                displayKey: dispKey
+                            )
+                            self.persistHabits(immediate: false)
+                            let count = self.habitEngine.sampleCount
+                            if self.habitSampleCount != count {
+                                self.habitSampleCount = count
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        passiveObserveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
     // MARK: - Asynchronous Non-Blocking Tiling
@@ -599,13 +1153,15 @@ final class TilingCoordinator: ObservableObject {
     func tileActivePreset(
         allowAutoLaunch: Bool? = nil,
         cliDisplayOverride: String? = nil,
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        recordHabitEvent: Bool = true
     ) {
         tilePreset(
             activePreset,
             allowAutoLaunch: allowAutoLaunch,
             cliDisplayOverride: cliDisplayOverride,
-            dryRun: dryRun
+            dryRun: dryRun,
+            recordHabitEvent: recordHabitEvent
         )
     }
 
@@ -614,11 +1170,27 @@ final class TilingCoordinator: ObservableObject {
         allowAutoLaunch: Bool? = nil,
         cliDisplayOverride: String? = nil,
         dryRun: Bool = false,
-        onlyBundleID: String? = nil
+        onlyBundleID: String? = nil,
+        recordHabitEvent: Bool = true
     ) {
         guard !isTiling else { return }
         liveResizeController.cancelSession()
         refreshLightweightState()
+
+        if !dryRun && onlyBundleID == nil {
+            lastActiveTileTime = CFAbsoluteTimeGetCurrent()
+            if recordHabitEvent && config.habitLearningEnabled {
+                let dispKey = HabitEngine.displayKey(for: resolvedDisplay(for: preset, cliOverride: cliDisplayOverride)?.screen)
+                habitEngine.recordActiveTile(
+                    mode: preset.layoutMode,
+                    slots: HabitEngine.slotEntries(from: preset.slots),
+                    displayKey: dispKey,
+                    split: preset.split
+                )
+                persistHabits(immediate: false)
+                syncHabitDerivedState()
+            }
+        }
 
         let shouldAutoLaunch = allowAutoLaunch ?? config.autoLaunchMissingApps
         let raiseWindows = config.raiseTiledWindows

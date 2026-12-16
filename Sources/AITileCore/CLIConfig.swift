@@ -108,7 +108,7 @@ public enum CLIParser {
     }
 
     public static let usageText: String = """
-    AI Trio Tile / AI四分屏 (v2.0) — Native macOS Quad & Trio Window Tiler Menu Bar App
+    AI Trio Tile / AI四分屏 (v2.1) — Native macOS Quad & Trio Window Tiler Menu Bar App
 
     Usage:
       AITrioTile                  Launch persistent macOS menu bar app (default)

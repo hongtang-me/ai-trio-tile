@@ -49,9 +49,23 @@ func runBuiltInSelfCheck() -> Int32 {
     if let encoded = try? ConfigCodec.encode(def),
        let decoded = try? ConfigCodec.decodeAndMigrate(data: encoded) {
         check(!decoded.migratedFromLegacy && decoded.config == def, "config round-trip")
+        check(decoded.config.habitLearningEnabled && decoded.config.passiveWindowObservationEnabled, "v2.1 habit defaults")
     } else {
         check(false, "config encode/decode failed")
     }
+
+    // 5. HabitEngine basic inference & golden ratio check
+    var habitEngine = HabitEngine()
+    let sampleSlots = [
+        HabitSlotEntry(role: .topLeft, bundleID: "com.apple.Safari"),
+        HabitSlotEntry(role: .topRight, bundleID: AppBinding.codex.bundleID),
+        HabitSlotEntry(role: .bottomLeft, bundleID: AppBinding.antigravity.bundleID),
+        HabitSlotEntry(role: .bottomRight, bundleID: AppBinding.orca.bundleID),
+    ]
+    habitEngine.recordActiveTile(mode: .quad2x2, slots: sampleSlots, displayKey: "DISP-1", split: .balanced)
+    habitEngine.recordRatioCommit(mode: .quad2x2, slots: sampleSlots, displayKey: "DISP-1", horizontalRatio: 0.38, verticalRatio: 0.61)
+    let golden = habitEngine.goldenRatio(for: .quad2x2, slots: sampleSlots, displayKey: "DISP-1")
+    check(golden != nil && abs((golden?.horizontalRatio ?? 0) - 0.38) < 0.01, "habit golden ratio memory")
 
     print("Unit tests: \(passed) passed, \(failed) failed")
     return failed == 0 ? 0 : 1

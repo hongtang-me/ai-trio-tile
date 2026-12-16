@@ -285,7 +285,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.coordinator.handleApplicationTerminated()
             }
         }
-        workspaceObservers = [launchObs, termObs]
+        let activateObs = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard let bundleID = app?.bundleIdentifier, let pid = app?.processIdentifier else { return }
+            Task { @MainActor [weak self] in
+                self?.coordinator.handleApplicationActivated(bundleID: bundleID, pid: pid)
+            }
+        }
+        workspaceObservers = [launchObs, termObs, activateObs]
 
         DistributedNotificationCenter.default().addObserver(
             self,

@@ -32,6 +32,7 @@ private final class SettingsUIState: ObservableObject {
     @Published var selectedPresetID: UUID
     @Published var pickingSlotRole: SlotRole?
     @Published var confirmResetAll = false
+    @Published var confirmClearHabits = false
 
     // Non-@Published shared draft store so 160Hz canvas/slider drags never rebuild SettingsWindowView
     let draftStore = SplitDraftStore()
@@ -280,10 +281,19 @@ struct SettingsWindowView: View {
             AppPickerSheet(
                 slotRole: role,
                 currentBinding: selectedPreset.app(for: role),
+                recommendations: coordinator.slotRecommendations(
+                    for: selectedPreset,
+                    role: role,
+                    excludingCurrentSlot: true,
+                    limit: 3
+                ),
                 onSelect: { newBinding in
-                    var updated = selectedPreset
-                    updated.setApp(newBinding, for: role)
-                    coordinator.updatePreset(updated)
+                    coordinator.assignAppToSlot(
+                        presetID: selectedPreset.id,
+                        role: role,
+                        app: newBinding,
+                        swapExisting: false
+                    )
                     ui.pickingSlotRole = nil
                 },
                 onCancel: {
@@ -751,9 +761,12 @@ struct SettingsWindowView: View {
 
                             if slot.app != nil {
                                 Button {
-                                    var updated = preset
-                                    updated.setApp(nil, for: slot.role)
-                                    coordinator.updatePreset(updated)
+                                    coordinator.assignAppToSlot(
+                                        presetID: preset.id,
+                                        role: slot.role,
+                                        app: nil,
+                                        swapExisting: false
+                                    )
                                 } label: {
                                     Image(systemName: "xmark.circle")
                                         .foregroundStyle(.secondary)
@@ -765,6 +778,26 @@ struct SettingsWindowView: View {
                         }
                         if slot.role != preset.slots.last?.role {
                             Divider()
+                        }
+                    }
+
+                    if coordinator.config.habitLearningEnabled {
+                        Divider()
+                        let hasEmptySlots = preset.slots.contains { $0.app == nil }
+                        HStack(spacing: 10) {
+                            Text(hasEmptySlots
+                                 ? "可按使用习惯与已运行应用自动补全空缺格位"
+                                 : "可按当前运行应用与使用习惯一键重新匹配全部格位")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                ui.draftStore.clear()
+                                _ = coordinator.applySmartFill(for: preset.id, fillEmptyOnly: hasEmptySlots)
+                            } label: {
+                                Label("智能补位", systemImage: "sparkles")
+                            }
+                            .controlSize(.small)
                         }
                     }
                 }
@@ -1041,8 +1074,96 @@ struct SettingsWindowView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+
+                GroupBox("本地习惯学习（纯离线）") {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("启用本地习惯学习与智能推荐")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("按 14 天时间衰减在本地学习常用组合、单格 Top-3 与黄金比例，仅在有实质更好的方案时展示「✨ 猜你想要」。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { coordinator.config.habitLearningEnabled },
+                                    set: { val in
+                                        coordinator.setHabitLearningEnabled(val)
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel("启用本地习惯学习与智能推荐")
+                        }
+
+                        Divider()
+
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("静默记录手动拖窗位置")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(coordinator.config.habitLearningEnabled ? .primary : .secondary)
+                                Text("仅存本机应用标识与象限，绝不读取窗口内容；切换应用停稳后低频低权重记录，不增加主线程负担。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { coordinator.config.passiveWindowObservationEnabled },
+                                    set: { val in
+                                        coordinator.setPassiveWindowObservationEnabled(val)
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(!coordinator.config.habitLearningEnabled)
+                            .accessibilityLabel("静默记录手动拖窗位置")
+                        }
+
+                        Divider()
+
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("本地学习数据状态")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text("已记录 \(coordinator.habitSampleCount) 条样本 · 已记忆 \(coordinator.habitGoldenRatioCount) 组黄金比例（独立存储于本机 habits.json）")
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Button("清空学习记录", role: .destructive) {
+                                ui.confirmClearHabits = true
+                            }
+                            .controlSize(.small)
+                            .disabled(coordinator.habitSampleCount == 0)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(20)
+        }
+        .confirmationDialog(
+            "确认清空所有学习记录？",
+            isPresented: $ui.confirmClearHabits,
+            titleVisibility: .visible
+        ) {
+            Button("清空学习记录", role: .destructive) {
+                coordinator.clearHabitData()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除本机 habits.json 与内存中的习惯样本及黄金比例记忆，不会影响已保存的场景预设。")
         }
     }
 

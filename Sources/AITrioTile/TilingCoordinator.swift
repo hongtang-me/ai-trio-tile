@@ -21,6 +21,8 @@ final class TilingCoordinator: ObservableObject {
     let hotkeyManager: GlobalHotkeyManager
 
     private let tilingQueue = DispatchQueue(label: "io.github.hongtang-me.ai-trio-tile.tiling", qos: .userInitiated)
+    private let persistQueue = DispatchQueue(label: "io.github.hongtang-me.ai-trio-tile.persist", qos: .utility)
+    private let liveResizeController = LiveResizeController()
     private var screenChangeWorkItem: DispatchWorkItem?
     private var appLaunchWorkItems: [String: DispatchWorkItem] = [:]
     private var lastTopologySignature: String = ""
@@ -35,8 +37,10 @@ final class TilingCoordinator: ObservableObject {
         self.hotkeyManager = GlobalHotkeyManager()
         let loaded = store.load()
         self.config = loaded.config
+        self.loginItemEnabled = loaded.config.launchAtLogin
+        self.loginItemStatusText = loaded.config.launchAtLogin ? "已开启开机自启" : "未开启"
 
-        refreshSystemState()
+        refreshLightweightState()
         lastTopologySignature = DisplayResolver.topologySignature(for: screens)
 
         if registerHotkeys {
@@ -46,6 +50,7 @@ final class TilingCoordinator: ObservableObject {
     }
 
     func shutdown() {
+        liveResizeController.cancelSession()
         axPollTimer?.invalidate()
         axPollTimer = nil
         screenChangeWorkItem?.cancel()
@@ -56,7 +61,10 @@ final class TilingCoordinator: ObservableObject {
             item.cancel()
         }
         appLaunchWorkItems.removeAll()
-        persistConfig(immediate: true)
+
+        let finalSnapshot = config
+        let storeRef = store
+        Self.flushPersistSynchronously(snapshot: finalSnapshot, to: storeRef, on: persistQueue)
         hotkeyManager.unregisterAll()
     }
 
@@ -78,18 +86,54 @@ final class TilingCoordinator: ObservableObject {
         resolvedDisplay(for: activePreset)
     }
 
+    func ratioBounds(for preset: TilePreset, cliOverride: String? = nil) -> GeometryEngine.QuadRatioBounds {
+        guard config.enforceMinSizeBounds,
+              preset.layoutMode == .quad2x2,
+              let disp = resolvedDisplay(for: preset, cliOverride: cliOverride) else {
+            return .unconstrained
+        }
+        return GeometryEngine.computeQuadRatioBounds(
+            for: preset,
+            in: disp.axVisibleRect,
+            minSizes: config.effectiveMinSizes
+        )
+    }
+
+    func effectiveSplit(for preset: TilePreset, cliOverride: String? = nil) -> SplitConfiguration {
+        guard config.enforceMinSizeBounds, preset.layoutMode == .quad2x2 else {
+            return preset.split.clamped()
+        }
+        return ratioBounds(for: preset, cliOverride: cliOverride).clamp(preset.split)
+    }
+
+    func clearLearnedMinSizes() {
+        guard !config.learnedMinSizes.isEmpty else { return }
+        config.learnedMinSizes.removeAll()
+        persistConfig(immediate: true)
+    }
+
     func isAppRunning(_ bundleID: String) -> Bool {
         runningBundleIDs.contains(bundleID)
     }
 
     // MARK: - System State Refresh
 
-    func refreshSystemState() {
-        screens = ScreenInspector.currentScreens()
-        axTrusted = lockedPreviewAXTrusted ?? AccessibilityEngine.isTrusted(prompt: false)
-        stageManagerEnabled = AccessibilityEngine.isStageManagerEnabled()
-        loginItemEnabled = LoginItemManager.isEnabled
-        loginItemStatusText = LoginItemManager.statusDescription
+    /// Lightweight main-thread state refresh for status bar popover open, context menu, and pre-tile.
+    /// Never invokes `SMAppService.mainApp.status` XPC and guards every `@Published` property against
+    /// redundant `objectWillChange` broadcasts.
+    func refreshLightweightState() {
+        let newScreens = ScreenInspector.currentScreens()
+        if screens != newScreens {
+            screens = newScreens
+        }
+        let newTrusted = lockedPreviewAXTrusted ?? AccessibilityEngine.isTrusted(prompt: false)
+        if axTrusted != newTrusted {
+            axTrusted = newTrusted
+        }
+        let newStage = AccessibilityEngine.isStageManagerEnabled()
+        if stageManagerEnabled != newStage {
+            stageManagerEnabled = newStage
+        }
         refreshRunningApps()
 
         if axTrusted {
@@ -100,15 +144,45 @@ final class TilingCoordinator: ObservableObject {
         }
     }
 
+    /// Queries `SMAppService.mainApp.status` once on a background queue so Settings Tab 3 stays
+    /// accurate without ever stalling the main thread.
+    func refreshLoginItemStatusAsync() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let snap = LoginItemManager.currentSnapshot()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.loginItemEnabled != snap.isEnabled {
+                        self.loginItemEnabled = snap.isEnabled
+                    }
+                    if self.loginItemStatusText != snap.statusDescription {
+                        self.loginItemStatusText = snap.statusDescription
+                    }
+                }
+            }
+        }
+    }
+
+    func refreshSystemState() {
+        refreshLightweightState()
+        refreshLoginItemStatusAsync()
+    }
+
     func injectPreviewState(axTrusted: Bool, lastReport: TilingRunReport?) {
         self.lockedPreviewAXTrusted = axTrusted
         self.axTrusted = axTrusted
         self.lastReport = lastReport
+        if axTrusted {
+            axPollTimer?.invalidate()
+            axPollTimer = nil
+        }
     }
 
     func refreshRunningApps() {
-        let ids = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)
-        runningBundleIDs = Set(ids)
+        let ids = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        if runningBundleIDs != ids {
+            runningBundleIDs = ids
+        }
     }
 
     private func startAXPollTimerIfNeeded() {
@@ -136,21 +210,37 @@ final class TilingCoordinator: ObservableObject {
 
     // MARK: - Persistence & Hotkey Sync
 
-    func persistConfig(immediate: Bool = false) {
-        let normalized = config.normalized()
-        if normalized != config {
-            config = normalized
+    private nonisolated static func makePersistWorkItem(
+        snapshot: AppConfig,
+        store: ConfigFileStore
+    ) -> DispatchWorkItem {
+        DispatchWorkItem {
+            try? store.save(snapshot)
         }
+    }
+
+    private nonisolated static func flushPersistSynchronously(
+        snapshot: AppConfig,
+        to store: ConfigFileStore,
+        on queue: DispatchQueue
+    ) {
+        queue.sync {
+            try? store.save(snapshot)
+        }
+    }
+
+    /// Persists an immutable value snapshot of `config` strictly off the main thread on `persistQueue`.
+    /// Normalization, JSON encoding, and `.atomic` file replacement never block UI frames.
+    func persistConfig(immediate: Bool = false) {
         saveWorkItem?.cancel()
+        saveWorkItem = nil
+
+        let item = Self.makePersistWorkItem(snapshot: config, store: store)
         if immediate {
-            try? store.save(config)
+            persistQueue.async(execute: item)
         } else {
-            let snapshot = config
-            let item = DispatchWorkItem { [store] in
-                try? store.save(snapshot)
-            }
             saveWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+            persistQueue.asyncAfter(deadline: .now() + 0.25, execute: item)
         }
     }
 
@@ -172,32 +262,58 @@ final class TilingCoordinator: ObservableObject {
                 self.tilePreset(preset)
             }
         )
-        hotkeyError = hotkeyManager.lastRegistrationError
+        let newErr = hotkeyManager.lastRegistrationError
+        if hotkeyError != newErr {
+            hotkeyError = newErr
+        }
     }
 
     func setGlobalHotkey(_ combo: HotkeyCombo?) {
+        guard config.globalHotkey != combo else { return }
         config.globalHotkey = combo
         persistConfig(immediate: true)
         applyHotkeys()
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
-        let result = LoginItemManager.setEnabled(enabled)
-        loginItemEnabled = LoginItemManager.isEnabled
-        loginItemStatusText = LoginItemManager.statusDescription
-        config.launchAtLogin = loginItemEnabled
-        persistConfig(immediate: true)
-        if case .failure(let error) = result {
-            statusBannerMessage = "开机自启设置失败：\(error.localizedDescription)"
-        } else {
-            statusBannerMessage = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = LoginItemManager.setEnabled(enabled)
+            let snap: LoginItemSnapshot
+            let errorMessage: String?
+            switch result {
+            case .success(let updated):
+                snap = updated
+                errorMessage = nil
+            case .failure(let error):
+                snap = LoginItemManager.currentSnapshot()
+                errorMessage = "开机自启设置失败：\(error.localizedDescription)"
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.loginItemEnabled != snap.isEnabled {
+                        self.loginItemEnabled = snap.isEnabled
+                    }
+                    if self.loginItemStatusText != snap.statusDescription {
+                        self.loginItemStatusText = snap.statusDescription
+                    }
+                    if self.config.launchAtLogin != snap.isEnabled {
+                        self.config.launchAtLogin = snap.isEnabled
+                        self.persistConfig(immediate: true)
+                    }
+                    if self.statusBannerMessage != errorMessage {
+                        self.statusBannerMessage = errorMessage
+                    }
+                }
+            }
         }
     }
 
     // MARK: - Preset Management CRUD
 
     func selectPreset(_ id: UUID) {
-        guard config.presets.contains(where: { $0.id == id }) else { return }
+        guard config.activePresetID != id,
+              config.presets.contains(where: { $0.id == id }) else { return }
         config.activePresetID = id
         persistConfig(immediate: true)
         onActivePresetChanged?(activePreset)
@@ -267,7 +383,11 @@ final class TilingCoordinator: ObservableObject {
 
     func updatePreset(_ updated: TilePreset, reRegisterHotkeys: Bool = false) {
         guard let idx = config.presets.firstIndex(where: { $0.id == updated.id }) else { return }
-        config.presets[idx] = updated.normalized()
+        let normalized = updated.normalized()
+        guard config.presets[idx] != normalized || reRegisterHotkeys else { return }
+        if config.presets[idx] != normalized {
+            config.presets[idx] = normalized
+        }
         persistConfig(immediate: reRegisterHotkeys)
         if reRegisterHotkeys {
             applyHotkeys()
@@ -277,17 +397,132 @@ final class TilingCoordinator: ObservableObject {
         }
     }
 
-    func updateSplit(_ split: SplitConfiguration, for presetID: UUID) {
-        guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
-        config.presets[idx].split = split.clamped()
-        persistConfig(immediate: false)
+    /// Enqueues a live desktop window resize during drag WITHOUT mutating `@Published var config`
+    /// or scheduling disk writes. Only active when `config.liveResizeWhileDragging` is enabled.
+    func previewLiveSplit(_ split: SplitConfiguration, for presetID: UUID) {
+        guard config.liveResizeWhileDragging,
+              axTrusted,
+              !isTiling,
+              presetID == config.activePresetID,
+              let preset = config.presets.first(where: { $0.id == presetID }) else {
+            return
+        }
+        var candidate = preset
+        candidate.split = split.clamped()
+        let effective = effectiveSplit(for: candidate)
+        applyLiveSplit(for: preset, splitOverride: effective, settle: false)
     }
 
-    func resetSplit(for presetID: UUID) {
+    /// Commits a finished drag/slider split change once to `config`, schedules background persistence,
+    /// and (when `applyToWindows` is true) immediately snaps the active preset's windows into place.
+    func commitSplit(_ split: SplitConfiguration, for presetID: UUID, applyToWindows: Bool = true) {
         guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
-        config.presets[idx].split.horizontalRatio = 0.5
-        config.presets[idx].split.verticalRatio = 0.5
-        persistConfig(immediate: true)
+        var candidate = config.presets[idx]
+        candidate.split = split.clamped()
+        if config.enforceMinSizeBounds && candidate.layoutMode == .quad2x2 {
+            let bounds = ratioBounds(for: candidate)
+            candidate.split = bounds.clamp(candidate.split)
+        }
+        if config.presets[idx].split != candidate.split {
+            config.presets[idx].split = candidate.split
+            persistConfig(immediate: false)
+        }
+        if applyToWindows {
+            applyLiveSplit(for: config.presets[idx], splitOverride: candidate.split, settle: true)
+        }
+    }
+
+    func updateSplit(_ split: SplitConfiguration, for presetID: UUID, liveApply: Bool = false) {
+        guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
+        var candidate = config.presets[idx]
+        candidate.split = split.clamped()
+        if config.enforceMinSizeBounds && candidate.layoutMode == .quad2x2 {
+            let bounds = ratioBounds(for: candidate)
+            candidate.split = bounds.clamp(candidate.split)
+        }
+        guard config.presets[idx].split != candidate.split else { return }
+        config.presets[idx].split = candidate.split
+        persistConfig(immediate: false)
+        if liveApply && config.liveResizeWhileDragging {
+            applyLiveSplit(for: config.presets[idx], splitOverride: candidate.split, settle: false)
+        }
+    }
+
+    func resetSplit(for presetID: UUID, liveApply: Bool = false) {
+        guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
+        var candidate = config.presets[idx]
+        candidate.split.horizontalRatio = 0.5
+        candidate.split.verticalRatio = 0.5
+        if config.enforceMinSizeBounds && candidate.layoutMode == .quad2x2 {
+            candidate.split = ratioBounds(for: candidate).clamp(candidate.split)
+        }
+        if config.presets[idx].split != candidate.split {
+            config.presets[idx].split = candidate.split
+            persistConfig(immediate: false)
+        }
+        if liveApply {
+            applyLiveSplit(for: config.presets[idx], splitOverride: candidate.split, settle: true)
+        }
+    }
+
+    func finishLiveResize(for presetID: UUID) {
+        persistConfig(immediate: false)
+        if let preset = config.presets.first(where: { $0.id == presetID }) {
+            applyLiveSplit(for: preset, splitOverride: nil, settle: true)
+        }
+    }
+
+    private func applyLiveSplit(for preset: TilePreset, splitOverride: SplitConfiguration?, settle: Bool) {
+        guard axTrusted,
+              !isTiling,
+              preset.id == config.activePresetID,
+              let disp = resolvedDisplay(for: preset) else {
+            return
+        }
+
+        let activeSplit = splitOverride ?? effectiveSplit(for: preset)
+        let slotRects = GeometryEngine.computeSlotRects(
+            for: preset.layoutMode,
+            split: activeSplit,
+            in: disp.axVisibleRect
+        )
+        let targets: [LiveResizeTarget] = preset.slots.compactMap { slot in
+            guard let app = slot.app, let rect = slotRects[slot.role] else { return nil }
+            return LiveResizeTarget(role: slot.role, bundleID: app.bundleID, label: app.label, targetRect: rect)
+        }
+        guard !targets.isEmpty else { return }
+
+        let onSettled: (@Sendable ([LiveResizeObservation]) -> Void)?
+        if settle {
+            onSettled = { [weak self] observations in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    var didLearn = false
+                    for obs in observations {
+                        if self.config.recordObservedWindowSize(
+                            bundleID: obs.bundleID,
+                            targetRect: obs.targetRect,
+                            actualRect: obs.actualRect,
+                            clampedByMinSize: obs.clampedByMinSize
+                        ) {
+                            didLearn = true
+                        }
+                    }
+                    if didLearn {
+                        self.persistConfig(immediate: false)
+                    }
+                }
+            }
+        } else {
+            onSettled = nil
+        }
+
+        liveResizeController.enqueue(
+            targets: targets,
+            screenRect: disp.axVisibleRect,
+            settle: settle,
+            onSettled: onSettled
+        )
     }
 
     func resetAllDefaults() {
@@ -300,13 +535,19 @@ final class TilingCoordinator: ObservableObject {
     // MARK: - Display Change & App Launch Automation
 
     func handleScreenParametersChanged() {
-        screens = ScreenInspector.currentScreens()
+        let newScreens = ScreenInspector.currentScreens()
+        if screens != newScreens {
+            screens = newScreens
+        }
         let newSignature = DisplayResolver.topologySignature(for: screens)
         guard newSignature != lastTopologySignature else { return }
         lastTopologySignature = newSignature
 
         guard config.autoTileOnDisplayChange else { return }
-        axTrusted = AccessibilityEngine.isTrusted(prompt: false)
+        let newTrusted = AccessibilityEngine.isTrusted(prompt: false)
+        if axTrusted != newTrusted {
+            axTrusted = newTrusted
+        }
         guard axTrusted else { return }
 
         screenChangeWorkItem?.cancel()
@@ -323,10 +564,14 @@ final class TilingCoordinator: ObservableObject {
     }
 
     func handleApplicationLaunched(bundleID: String) {
+        InstalledAppsCatalog.invalidateMissingEntry(for: bundleID)
         refreshRunningApps()
         guard config.autoTileOnAppLaunch else { return }
         guard activePreset.slots.contains(where: { $0.app?.bundleID == bundleID }) else { return }
-        axTrusted = AccessibilityEngine.isTrusted(prompt: false)
+        let newTrusted = AccessibilityEngine.isTrusted(prompt: false)
+        if axTrusted != newTrusted {
+            axTrusted = newTrusted
+        }
         guard axTrusted else { return }
 
         appLaunchWorkItems[bundleID]?.cancel()
@@ -372,12 +617,15 @@ final class TilingCoordinator: ObservableObject {
         onlyBundleID: String? = nil
     ) {
         guard !isTiling else { return }
-        refreshSystemState()
+        liveResizeController.cancelSession()
+        refreshLightweightState()
 
         let shouldAutoLaunch = allowAutoLaunch ?? config.autoLaunchMissingApps
         let raiseWindows = config.raiseTiledWindows
         let screensSnapshot = screens
         let stageOn = stageManagerEnabled
+        let minSizesSnapshot = config.effectiveMinSizes
+        let enforceMinBounds = config.enforceMinSizeBounds
 
         isTiling = true
         tilingQueue.async { [weak self] in
@@ -387,6 +635,8 @@ final class TilingCoordinator: ObservableObject {
                 allowAutoLaunch: shouldAutoLaunch,
                 raiseTiledWindows: raiseWindows,
                 stageManagerEnabled: stageOn,
+                minSizes: minSizesSnapshot,
+                enforceMinSizeBounds: enforceMinBounds,
                 cliDisplayOverride: cliDisplayOverride,
                 dryRun: dryRun,
                 onlyBundleID: onlyBundleID,
@@ -396,9 +646,34 @@ final class TilingCoordinator: ObservableObject {
                 guard let self else { return }
                 self.isTiling = false
                 self.lastReport = report
-                self.axTrusted = report.axTrusted
+                if self.axTrusted != report.axTrusted {
+                    self.axTrusted = report.axTrusted
+                }
+                if !dryRun {
+                    self.recordObservedMinSizes(from: report)
+                }
                 self.refreshRunningApps()
             }
+        }
+    }
+
+    private func recordObservedMinSizes(from report: TilingRunReport) {
+        var didLearn = false
+        for r in report.results {
+            guard let actual = r.actualRect else { continue }
+            if r.status == .clampedByMinSize || r.status == .exact {
+                if config.recordObservedWindowSize(
+                    bundleID: r.app.bundleID,
+                    targetRect: r.targetRect,
+                    actualRect: actual,
+                    clampedByMinSize: r.status == .clampedByMinSize
+                ) {
+                    didLearn = true
+                }
+            }
+        }
+        if didLearn {
+            persistConfig(immediate: true)
         }
     }
 
@@ -410,6 +685,8 @@ final class TilingCoordinator: ObservableObject {
         allowAutoLaunch: Bool,
         raiseTiledWindows: Bool,
         stageManagerEnabled: Bool,
+        minSizes: [String: AppWindowMinSize] = AppWindowMinSize.builtInDefaults,
+        enforceMinSizeBounds: Bool = true,
         cliDisplayOverride: String? = nil,
         dryRun: Bool = false,
         onlyBundleID: String? = nil,
@@ -435,9 +712,28 @@ final class TilingCoordinator: ObservableObject {
             )
         }
 
+        let effectiveSplit: SplitConfiguration
+        if enforceMinSizeBounds && preset.layoutMode == .quad2x2 {
+            let bounds = GeometryEngine.computeQuadRatioBounds(
+                for: preset,
+                in: display.axVisibleRect,
+                minSizes: minSizes
+            )
+            effectiveSplit = bounds.clamp(preset.split)
+            if verbose && effectiveSplit != preset.split.clamped() {
+                let hOld = Int(round(preset.split.horizontalRatio * 100))
+                let vOld = Int(round(preset.split.verticalRatio * 100))
+                let hNew = Int(round(effectiveSplit.horizontalRatio * 100))
+                let vNew = Int(round(effectiveSplit.verticalRatio * 100))
+                print("Min-size guard clamped split: \(hOld)%:\(100 - hOld)% / \(vOld)%:\(100 - vOld)% -> \(hNew)%:\(100 - hNew)% / \(vNew)%:\(100 - vNew)%")
+            }
+        } else {
+            effectiveSplit = preset.split.clamped()
+        }
+
         let slotRects = GeometryEngine.computeSlotRects(
             for: preset.layoutMode,
-            split: preset.split,
+            split: effectiveSplit,
             in: display.axVisibleRect
         )
 

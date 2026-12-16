@@ -2,314 +2,98 @@ import AITileCore
 import AppKit
 import SwiftUI
 
+/// Lightweight drag-preview store shared strictly between `QuadCanvasView`, split ratio readouts,
+/// and fine-tune sliders. Parent views (`MenuBarPopoverView`, `SettingsWindowView`) hold this as a
+/// non-observed `let` reference so 160Hz drag updates never rebuild the surrounding view hierarchy.
 @MainActor
-private final class QuadCanvasDragState: ObservableObject {
-    @Published var isDraggingVertical = false
-    @Published var isDraggingHorizontal = false
-    @Published var isDraggingCrosshair = false
-    @Published var hoveredSlot: SlotRole?
+final class SplitDraftStore: ObservableObject {
+    @Published var draftSplit: SplitConfiguration?
 
-    var isDragging: Bool {
-        isDraggingVertical || isDraggingHorizontal || isDraggingCrosshair
+    func update(_ split: SplitConfiguration) {
+        if draftSplit != split {
+            draftSplit = split
+        }
+    }
+
+    func clear() {
+        if draftSplit != nil {
+            draftSplit = nil
+        }
     }
 }
 
-struct QuadCanvasView: View {
-    let preset: TilePreset
-    let displayRect: CGRect
-    let runningBundleIDs: Set<String>
+private enum CanvasDragAxis: Equatable {
+    case vertical
+    case horizontal
+    case crosshair
+}
+
+@MainActor
+private final class QuadCanvasDragState: ObservableObject {
+    @Published var activeAxis: CanvasDragAxis?
+    private var cursorPushed = false
+
+    var isDraggingVertical: Bool { activeAxis == .vertical }
+    var isDraggingHorizontal: Bool { activeAxis == .horizontal }
+    var isDraggingCrosshair: Bool { activeAxis == .crosshair }
+
+    func beginDrag(_ axis: CanvasDragAxis) {
+        guard activeAxis != axis else { return }
+        if cursorPushed {
+            NSCursor.pop()
+            cursorPushed = false
+        }
+        activeAxis = axis
+        let cursor: NSCursor
+        switch axis {
+        case .vertical: cursor = .resizeLeftRight
+        case .horizontal: cursor = .resizeUpDown
+        case .crosshair: cursor = .closedHand
+        }
+        cursor.push()
+        cursorPushed = true
+    }
+
+    func endDrag() {
+        if cursorPushed {
+            NSCursor.pop()
+            cursorPushed = false
+        }
+        if activeAxis != nil {
+            activeAxis = nil
+        }
+    }
+
+    func applyHoverCursor(_ cursor: NSCursor, inside: Bool) {
+        guard activeAxis == nil else { return }
+        if inside {
+            cursor.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+}
+
+@MainActor
+private final class QuadSlotHoverState: ObservableObject {
+    @Published var isHovered = false
+}
+
+/// Isolated quadrant card view so hovering a card redraws only that single card instead of
+/// rebuilding the entire canvas or parent popover.
+private struct QuadSlotCardView: View {
+    let role: SlotRole
+    let app: AppBinding?
+    let isRunning: Bool
     let isCompact: Bool
-    let canvasHeight: CGFloat
-    var onSplitChanged: (SplitConfiguration) -> Void
-    var onResetSplit: () -> Void
-    var onSlotTapped: ((SlotRole) -> Void)?
+    let isSelected: Bool
+    let pixelRect: CGRect
+    let cardSize: CGSize
+    var onTap: (() -> Void)?
 
-    @StateObject private var dragState = QuadCanvasDragState()
+    @StateObject private var hoverState = QuadSlotHoverState()
 
-    init(
-        preset: TilePreset,
-        displayRect: CGRect,
-        runningBundleIDs: Set<String>,
-        isCompact: Bool,
-        canvasHeight: CGFloat? = nil,
-        onSplitChanged: @escaping (SplitConfiguration) -> Void,
-        onResetSplit: @escaping () -> Void,
-        onSlotTapped: ((SlotRole) -> Void)? = nil
-    ) {
-        self.preset = preset
-        self.displayRect = displayRect
-        self.runningBundleIDs = runningBundleIDs
-        self.isCompact = isCompact
-        self.canvasHeight = canvasHeight ?? (isCompact ? 208 : 264)
-        self.onSplitChanged = onSplitChanged
-        self.onResetSplit = onResetSplit
-        self.onSlotTapped = onSlotTapped
-    }
-
-    private var isDragging: Bool {
-        dragState.isDragging
-    }
-
-    var body: some View {
-        let effectiveDisplayRect = (displayRect.width > 0 && displayRect.height > 0)
-            ? displayRect
-            : CGRect(x: 0, y: 0, width: 2560, height: 1440)
-        let computedSlots = GeometryEngine.computeSlotRects(
-            for: preset.layoutMode,
-            split: preset.split,
-            in: effectiveDisplayRect
-        )
-
-        ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: .underPageBackgroundColor))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.85), lineWidth: 1)
-                )
-
-            GeometryReader { geo in
-                let w = max(geo.size.width, 1)
-                let h = max(geo.size.height, 1)
-                let scaleX = w / max(effectiveDisplayRect.width, 1)
-                let scaleY = h / max(effectiveDisplayRect.height, 1)
-                let scale = min(scaleX, scaleY)
-
-                let basePad: CGFloat = isCompact ? 8 : 10
-                let baseGap: CGFloat = preset.layoutMode == .quad2x2
-                    ? (isCompact ? 10 : 12)
-                    : (isCompact ? 8 : 10)
-                let visualPad = min(max(basePad, CGFloat(preset.split.outerPadding) * scale + basePad), min(w, h) * 0.14)
-                let visualGap = min(max(baseGap, CGFloat(preset.split.gap) * scale + baseGap), min(w, h) * 0.16)
-                let innerRect = CGRect(
-                    x: visualPad,
-                    y: visualPad,
-                    width: max(w - visualPad * 2, 20),
-                    height: max(h - visualPad * 2, 20)
-                )
-
-                ZStack(alignment: .topLeading) {
-                    switch preset.layoutMode {
-                    case .quad2x2:
-                        quadCanvasBody(
-                            innerRect: innerRect,
-                            visualGap: visualGap,
-                            computedSlots: computedSlots
-                        )
-                    case .threeColumns:
-                        columnsCanvasBody(
-                            roles: [.left, .center, .right],
-                            innerRect: innerRect,
-                            visualGap: visualGap,
-                            computedSlots: computedSlots
-                        )
-                    case .twoColumns:
-                        columnsCanvasBody(
-                            roles: [.left, .right],
-                            innerRect: innerRect,
-                            visualGap: visualGap,
-                            computedSlots: computedSlots
-                        )
-                    }
-
-                    // Live floating ratio pill while dragging the cross split
-                    if isDragging && preset.layoutMode == .quad2x2 {
-                        let leftPct = Int(round(preset.split.horizontalRatio * 100))
-                        let topPct = Int(round(preset.split.verticalRatio * 100))
-                        Text("左右 \(leftPct)%:\(100 - leftPct)%  ·  上下 \(topPct)%:\(100 - topPct)%")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.ultraThickMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
-                            .position(x: w / 2, y: 20)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .coordinateSpace(name: "quadCanvas")
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: canvasHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    // MARK: - 2x2 Interactive Cross-Split Canvas
-
-    @ViewBuilder
-    private func quadCanvasBody(
-        innerRect: CGRect,
-        visualGap: CGFloat,
-        computedSlots: [SlotRole: CGRect]
-    ) -> some View {
-        let availW = max(innerRect.width - visualGap, 10)
-        let availH = max(innerRect.height - visualGap, 10)
-        let leftW = availW * CGFloat(preset.split.horizontalRatio)
-        let rightW = max(availW - leftW, 0)
-        let topH = availH * CGFloat(preset.split.verticalRatio)
-        let bottomH = max(availH - topH, 0)
-
-        let splitCenterX = innerRect.minX + leftW + visualGap / 2
-        let splitCenterY = innerRect.minY + topH + visualGap / 2
-
-        let frames: [(SlotRole, CGRect)] = [
-            (.topLeft, CGRect(x: innerRect.minX, y: innerRect.minY, width: leftW, height: topH)),
-            (.topRight, CGRect(x: innerRect.minX + leftW + visualGap, y: innerRect.minY, width: rightW, height: topH)),
-            (.bottomLeft, CGRect(x: innerRect.minX, y: innerRect.minY + topH + visualGap, width: leftW, height: bottomH)),
-            (.bottomRight, CGRect(x: innerRect.minX + leftW + visualGap, y: innerRect.minY + topH + visualGap, width: rightW, height: bottomH)),
-        ]
-
-        // 4 quadrant tiles
-        ForEach(frames, id: \.0) { role, frame in
-            slotCard(
-                role: role,
-                pixelRect: computedSlots[role] ?? .zero,
-                cardSize: frame.size
-            )
-            .frame(width: frame.width, height: frame.height)
-            .position(x: frame.midX, y: frame.midY)
-        }
-
-        // Draggable vertical divider bar
-        let vActive = dragState.isDraggingVertical || dragState.isDraggingCrosshair
-        Rectangle()
-            .fill(Color.clear)
-            .contentShape(Rectangle())
-            .overlay(
-                Capsule()
-                    .fill(vActive ? Color.accentColor : Color(nsColor: .tertiaryLabelColor).opacity(0.65))
-                    .frame(width: vActive ? 3 : 2)
-                    .padding(.vertical, 6)
-            )
-            .frame(width: max(visualGap + 6, 16), height: innerRect.height)
-            .position(x: splitCenterX, y: innerRect.midY)
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("quadCanvas"))
-                    .onChanged { value in
-                        dragState.isDraggingVertical = true
-                        let raw = Double((value.location.x - innerRect.minX) / max(innerRect.width, 1))
-                        let snapped = snapRatio(raw)
-                        var updated = preset.split
-                        updated.horizontalRatio = snapped
-                        onSplitChanged(updated)
-                    }
-                    .onEnded { _ in
-                        dragState.isDraggingVertical = false
-                    }
-            )
-            .onHover { inside in
-                if inside { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
-            }
-
-        // Draggable horizontal divider bar
-        let hActive = dragState.isDraggingHorizontal || dragState.isDraggingCrosshair
-        Rectangle()
-            .fill(Color.clear)
-            .contentShape(Rectangle())
-            .overlay(
-                Capsule()
-                    .fill(hActive ? Color.accentColor : Color(nsColor: .tertiaryLabelColor).opacity(0.65))
-                    .frame(height: hActive ? 3 : 2)
-                    .padding(.horizontal, 6)
-            )
-            .frame(width: innerRect.width, height: max(visualGap + 6, 16))
-            .position(x: innerRect.midX, y: splitCenterY)
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("quadCanvas"))
-                    .onChanged { value in
-                        dragState.isDraggingHorizontal = true
-                        let raw = Double((value.location.y - innerRect.minY) / max(innerRect.height, 1))
-                        let snapped = snapRatio(raw)
-                        var updated = preset.split
-                        updated.verticalRatio = snapped
-                        onSplitChanged(updated)
-                    }
-                    .onEnded { _ in
-                        dragState.isDraggingHorizontal = false
-                    }
-            )
-            .onHover { inside in
-                if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
-            }
-
-        // Center 2D crosshair handle (drag both axes, double-click resets 50%x50%)
-        let handleDiameter: CGFloat = isCompact ? 22 : 26
-        ZStack {
-            Circle()
-                .fill(dragState.isDraggingCrosshair ? Color.accentColor : Color(nsColor: .windowBackgroundColor))
-                .frame(width: handleDiameter, height: handleDiameter)
-                .shadow(color: .black.opacity(0.20), radius: 3.5, y: 1)
-                .overlay(
-                    Circle()
-                        .strokeBorder(
-                            dragState.isDraggingCrosshair ? Color.white.opacity(0.85) : Color.accentColor.opacity(0.85),
-                            lineWidth: 1.5
-                        )
-                )
-
-            Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-                .font(.system(size: isCompact ? 9.5 : 11, weight: .bold))
-                .foregroundStyle(dragState.isDraggingCrosshair ? Color.white : Color.accentColor)
-        }
-        .frame(width: handleDiameter + 4, height: handleDiameter + 4)
-        .contentShape(Circle())
-        .position(x: splitCenterX, y: splitCenterY)
-        .help("拖拽十字中心可同时调整左右与上下比例，双击重置为 50%×50%")
-        .accessibilityLabel("十字比例调节手柄")
-        .onTapGesture(count: 2) {
-            onResetSplit()
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .named("quadCanvas"))
-                .onChanged { value in
-                    dragState.isDraggingCrosshair = true
-                    let rawX = Double((value.location.x - innerRect.minX) / max(innerRect.width, 1))
-                    let rawY = Double((value.location.y - innerRect.minY) / max(innerRect.height, 1))
-                    var updated = preset.split
-                    updated.horizontalRatio = snapRatio(rawX)
-                    updated.verticalRatio = snapRatio(rawY)
-                    onSplitChanged(updated)
-                }
-                .onEnded { _ in
-                    dragState.isDraggingCrosshair = false
-                }
-        )
-        .onHover { inside in
-            if inside { NSCursor.openHand.set() } else { NSCursor.arrow.set() }
-        }
-    }
-
-    // MARK: - 3-Column / 2-Column Preview Canvas
-
-    @ViewBuilder
-    private func columnsCanvasBody(
-        roles: [SlotRole],
-        innerRect: CGRect,
-        visualGap: CGFloat,
-        computedSlots: [SlotRole: CGRect]
-    ) -> some View {
-        let count = CGFloat(max(roles.count, 1))
-        let totalGap = visualGap * CGFloat(max(roles.count - 1, 0))
-        let colW = max((innerRect.width - totalGap) / count, 10)
-
-        ForEach(Array(roles.enumerated()), id: \.element) { idx, role in
-            let x = innerRect.minX + CGFloat(idx) * (colW + visualGap)
-            let frame = CGRect(x: x, y: innerRect.minY, width: colW, height: innerRect.height)
-            slotCard(
-                role: role,
-                pixelRect: computedSlots[role] ?? .zero,
-                cardSize: frame.size
-            )
-            .frame(width: frame.width, height: frame.height)
-            .position(x: frame.midX, y: frame.midY)
-        }
-    }
-
-    // MARK: - Individual Slot Card
-
-    private func badgeAlignment(for role: SlotRole) -> Alignment {
+    private var badgeAlignment: Alignment {
         switch role {
         case .topRight, .bottomRight:
             return .topTrailing
@@ -318,44 +102,43 @@ struct QuadCanvasView: View {
         }
     }
 
-    @ViewBuilder
-    private func slotCard(role: SlotRole, pixelRect: CGRect, cardSize: CGSize) -> some View {
-        let app = preset.app(for: role)
-        let isRunning = app.map { runningBundleIDs.contains($0.bundleID) } ?? false
-        let isHovered = dragState.hoveredSlot == role && onSlotTapped != nil
-
+    var body: some View {
+        let isHovered = hoverState.isHovered && onTap != nil
         let showBadge = cardSize.width >= 76 && cardSize.height >= 54
-        let showDimensions = cardSize.width >= 96 && cardSize.height >= 82 && pixelRect.width > 0
+        let showDimensions = cardSize.width >= 96 && cardSize.height >= 74 && pixelRect.width > 0
         let iconSize: CGFloat = {
             if cardSize.height < 64 { return 18 }
-            if cardSize.width < 100 || cardSize.height < 80 { return 22 }
+            if cardSize.width < 104 || cardSize.height < 82 { return 22 }
             return isCompact ? 28 : 34
         }()
         let nameFontSize: CGFloat = {
             if cardSize.width < 96 { return 10.5 }
+            if cardSize.width < 116 || cardSize.height < 78 { return 11.5 }
             return isCompact ? 12 : 13
         }()
 
         Button {
-            onSlotTapped?(role)
+            onTap?()
         } label: {
             ZStack {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(Color(nsColor: .controlBackgroundColor))
-                    .shadow(color: Color.black.opacity(0.08), radius: 2, x: 0, y: 1)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(isSelected ? Color.accentColor.opacity(0.09) : Color.clear)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
                             .strokeBorder(
-                                isHovered ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.75),
-                                lineWidth: isHovered ? 1.5 : 1
+                                (isSelected || isHovered) ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.75),
+                                lineWidth: isSelected ? 2 : (isHovered ? 1.5 : 1)
                             )
                     )
 
-                VStack(spacing: cardSize.height < 68 ? 2 : 3) {
+                VStack(spacing: cardSize.height < 76 ? 2 : 3) {
                     if let app {
                         Image(nsImage: InstalledAppsCatalog.icon(for: app))
                             .resizable()
-                            .interpolation(.high)
                             .frame(width: iconSize, height: iconSize)
 
                         HStack(spacing: 4) {
@@ -385,34 +168,38 @@ struct QuadCanvasView: View {
                             .lineLimit(1)
                     }
                 }
-                .padding(.top, showBadge && cardSize.height >= 78 ? 6 : 2)
+                .padding(.top, showBadge && cardSize.height >= 84 ? 6 : 2)
                 .padding(.horizontal, 4)
 
-                // Outer-corner slot badge (placed away from the center crosshair handle)
                 if showBadge {
                     Text(role.displayName)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? Color.white : Color.secondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(
                             Capsule()
-                                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
+                                .fill(isSelected ? Color.accentColor : Color(nsColor: .windowBackgroundColor).opacity(0.92))
                         )
                         .overlay(
                             Capsule()
-                                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
+                                .strokeBorder(
+                                    isSelected ? Color.clear : Color(nsColor: .separatorColor).opacity(0.45),
+                                    lineWidth: 0.5
+                                )
                         )
-                        .padding(6)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: badgeAlignment(for: role))
+                        .padding(5)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: badgeAlignment)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(onSlotTapped == nil)
+        .disabled(onTap == nil)
         .onHover { inside in
-            dragState.hoveredSlot = inside ? role : (dragState.hoveredSlot == role ? nil : dragState.hoveredSlot)
+            if hoverState.isHovered != inside {
+                hoverState.isHovered = inside
+            }
         }
         .help(app.map { "\(role.displayName)：\($0.label)（\($0.bundleID)）" } ?? "\(role.displayName)：点击选择应用")
         .accessibilityElement(children: .combine)
@@ -421,13 +208,351 @@ struct QuadCanvasView: View {
                 ?? "\(role.displayName)，未绑定应用"
         )
     }
+}
 
-    private func snapRatio(_ raw: Double) -> Double {
-        let clamped = SplitConfiguration.clampRatio(raw)
-        // Magnetic detent at 50% for effortless balanced alignment
-        if abs(clamped - 0.5) < 0.015 {
-            return 0.5
+struct QuadCanvasView: View {
+    let preset: TilePreset
+    let displayRect: CGRect
+    let runningBundleIDs: Set<String>
+    let isCompact: Bool
+    let canvasHeight: CGFloat
+    let ratioBounds: GeometryEngine.QuadRatioBounds
+    let selectedSlot: SlotRole?
+    @ObservedObject var draftStore: SplitDraftStore
+    var onLivePreviewSplit: ((SplitConfiguration) -> Void)?
+    var onCommitSplit: (SplitConfiguration) -> Void
+    var onResetSplit: () -> Void
+    var onSlotTapped: ((SlotRole) -> Void)?
+
+    @StateObject private var dragState = QuadCanvasDragState()
+
+    init(
+        preset: TilePreset,
+        displayRect: CGRect,
+        runningBundleIDs: Set<String>,
+        isCompact: Bool,
+        canvasHeight: CGFloat? = nil,
+        ratioBounds: GeometryEngine.QuadRatioBounds = .unconstrained,
+        selectedSlot: SlotRole? = nil,
+        draftStore: SplitDraftStore,
+        onLivePreviewSplit: ((SplitConfiguration) -> Void)? = nil,
+        onCommitSplit: @escaping (SplitConfiguration) -> Void,
+        onResetSplit: @escaping () -> Void,
+        onSlotTapped: ((SlotRole) -> Void)? = nil
+    ) {
+        self.preset = preset
+        self.displayRect = displayRect
+        self.runningBundleIDs = runningBundleIDs
+        self.isCompact = isCompact
+        self.canvasHeight = canvasHeight ?? (isCompact ? 208 : 264)
+        self.ratioBounds = ratioBounds
+        self.selectedSlot = selectedSlot
+        self.draftStore = draftStore
+        self.onLivePreviewSplit = onLivePreviewSplit
+        self.onCommitSplit = onCommitSplit
+        self.onResetSplit = onResetSplit
+        self.onSlotTapped = onSlotTapped
+    }
+
+    private var effectiveSplit: SplitConfiguration {
+        let base = draftStore.draftSplit ?? preset.split
+        return preset.layoutMode == .quad2x2 ? ratioBounds.clamp(base) : base.clamped()
+    }
+
+    var body: some View {
+        let effectiveDisplayRect = (displayRect.width > 0 && displayRect.height > 0)
+            ? displayRect
+            : CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let activeSplit = effectiveSplit
+        let computedSlots = GeometryEngine.computeSlotRects(
+            for: preset.layoutMode,
+            split: activeSplit,
+            in: effectiveDisplayRect
+        )
+
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .underPageBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.85), lineWidth: 1)
+                )
+
+            GeometryReader { geo in
+                let w = max(geo.size.width, 1)
+                let h = max(geo.size.height, 1)
+                let scaleX = w / max(effectiveDisplayRect.width, 1)
+                let scaleY = h / max(effectiveDisplayRect.height, 1)
+                let scale = min(scaleX, scaleY)
+
+                let basePad: CGFloat = isCompact ? 8 : 10
+                let baseGap: CGFloat = preset.layoutMode == .quad2x2
+                    ? (isCompact ? 10 : 12)
+                    : (isCompact ? 8 : 10)
+                let visualPad = min(max(basePad, CGFloat(activeSplit.outerPadding) * scale + basePad), min(w, h) * 0.14)
+                let visualGap = min(max(baseGap, CGFloat(activeSplit.gap) * scale + baseGap), min(w, h) * 0.16)
+                let innerRect = CGRect(
+                    x: visualPad,
+                    y: visualPad,
+                    width: max(w - visualPad * 2, 20),
+                    height: max(h - visualPad * 2, 20)
+                )
+
+                ZStack(alignment: .topLeading) {
+                    switch preset.layoutMode {
+                    case .quad2x2:
+                        quadCanvasBody(
+                            activeSplit: activeSplit,
+                            innerRect: innerRect,
+                            visualGap: visualGap,
+                            computedSlots: computedSlots
+                        )
+                    case .threeColumns:
+                        columnsCanvasBody(
+                            roles: [.left, .center, .right],
+                            innerRect: innerRect,
+                            visualGap: visualGap,
+                            computedSlots: computedSlots
+                        )
+                    case .twoColumns:
+                        columnsCanvasBody(
+                            roles: [.left, .right],
+                            innerRect: innerRect,
+                            visualGap: visualGap,
+                            computedSlots: computedSlots
+                        )
+                    }
+                }
+                .frame(width: w, height: h, alignment: .topLeading)
+                .coordinateSpace(name: "quadCanvas")
+            }
         }
-        return (clamped * 100).rounded() / 100.0
+        .frame(maxWidth: .infinity)
+        .frame(height: canvasHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onDisappear {
+            dragState.endDrag()
+        }
+    }
+
+    // MARK: - 2x2 Interactive Cross-Split Canvas
+
+    @ViewBuilder
+    private func quadCanvasBody(
+        activeSplit: SplitConfiguration,
+        innerRect: CGRect,
+        visualGap: CGFloat,
+        computedSlots: [SlotRole: CGRect]
+    ) -> some View {
+        let availW = max(innerRect.width - visualGap, 10)
+        let availH = max(innerRect.height - visualGap, 10)
+        let leftW = availW * CGFloat(activeSplit.horizontalRatio)
+        let rightW = max(availW - leftW, 0)
+        let topH = availH * CGFloat(activeSplit.verticalRatio)
+        let bottomH = max(availH - topH, 0)
+
+        let splitCenterX = innerRect.minX + leftW + visualGap / 2
+        let splitCenterY = innerRect.minY + topH + visualGap / 2
+
+        let frames: [(SlotRole, CGRect)] = [
+            (.topLeft, CGRect(x: innerRect.minX, y: innerRect.minY, width: leftW, height: topH)),
+            (.topRight, CGRect(x: innerRect.minX + leftW + visualGap, y: innerRect.minY, width: rightW, height: topH)),
+            (.bottomLeft, CGRect(x: innerRect.minX, y: innerRect.minY + topH + visualGap, width: leftW, height: bottomH)),
+            (.bottomRight, CGRect(x: innerRect.minX + leftW + visualGap, y: innerRect.minY + topH + visualGap, width: rightW, height: bottomH)),
+        ]
+
+        // 4 quadrant tiles (positioned via .offset from topLeading so hit regions never expand to cover siblings)
+        ForEach(frames, id: \.0) { role, frame in
+            let app = preset.app(for: role)
+            let isRunning = app.map { runningBundleIDs.contains($0.bundleID) } ?? false
+            QuadSlotCardView(
+                role: role,
+                app: app,
+                isRunning: isRunning,
+                isCompact: isCompact,
+                isSelected: selectedSlot == role,
+                pixelRect: computedSlots[role] ?? .zero,
+                cardSize: frame.size,
+                onTap: onSlotTapped.map { handler in { handler(role) } }
+            )
+            .frame(width: frame.width, height: frame.height)
+            .offset(x: frame.minX, y: frame.minY)
+        }
+
+        // Draggable vertical divider bar (gestures strictly bounded to the narrow gutter strip)
+        let vActive = dragState.isDraggingVertical || dragState.isDraggingCrosshair
+        let vHitW = max(visualGap + 4, 14)
+        Rectangle()
+            .fill(Color.clear)
+            .overlay(
+                Capsule()
+                    .fill(vActive ? Color.accentColor : Color(nsColor: .tertiaryLabelColor).opacity(0.65))
+                    .frame(width: vActive ? 3 : 2)
+                    .padding(.vertical, 6)
+            )
+            .frame(width: vHitW, height: innerRect.height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("quadCanvas"))
+                    .onChanged { value in
+                        dragState.beginDrag(.vertical)
+                        let raw = Double((value.location.x - innerRect.minX - visualGap / 2) / max(availW, 1))
+                        let snapped = GeometryEngine.snapSplitRatio(
+                            raw,
+                            minBound: ratioBounds.minHorizontalRatio,
+                            maxBound: ratioBounds.maxHorizontalRatio
+                        )
+                        var updated = activeSplit
+                        updated.horizontalRatio = snapped
+                        handleDraftDragUpdate(updated, current: activeSplit)
+                    }
+                    .onEnded { _ in
+                        finishDraftDrag()
+                    }
+            )
+            .onHover { inside in
+                dragState.applyHoverCursor(.resizeLeftRight, inside: inside)
+            }
+            .offset(x: splitCenterX - vHitW / 2, y: innerRect.minY)
+
+        // Draggable horizontal divider bar (gestures strictly bounded to the narrow gutter strip)
+        let hActive = dragState.isDraggingHorizontal || dragState.isDraggingCrosshair
+        let hHitH = max(visualGap + 4, 14)
+        Rectangle()
+            .fill(Color.clear)
+            .overlay(
+                Capsule()
+                    .fill(hActive ? Color.accentColor : Color(nsColor: .tertiaryLabelColor).opacity(0.65))
+                    .frame(height: hActive ? 3 : 2)
+                    .padding(.horizontal, 6)
+            )
+            .frame(width: innerRect.width, height: hHitH)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .named("quadCanvas"))
+                    .onChanged { value in
+                        dragState.beginDrag(.horizontal)
+                        let raw = Double((value.location.y - innerRect.minY - visualGap / 2) / max(availH, 1))
+                        let snapped = GeometryEngine.snapSplitRatio(
+                            raw,
+                            minBound: ratioBounds.minVerticalRatio,
+                            maxBound: ratioBounds.maxVerticalRatio
+                        )
+                        var updated = activeSplit
+                        updated.verticalRatio = snapped
+                        handleDraftDragUpdate(updated, current: activeSplit)
+                    }
+                    .onEnded { _ in
+                        finishDraftDrag()
+                    }
+            )
+            .onHover { inside in
+                dragState.applyHoverCursor(.resizeUpDown, inside: inside)
+            }
+            .offset(x: innerRect.minX, y: splitCenterY - hHitH / 2)
+
+        // Center 2D crosshair handle (gestures strictly bounded to the center circle, never stealing quadrant clicks)
+        let handleDiameter: CGFloat = isCompact ? 22 : 26
+        let handleHitSize: CGFloat = handleDiameter + 4
+        ZStack {
+            Circle()
+                .fill(dragState.isDraggingCrosshair ? Color.accentColor : Color(nsColor: .windowBackgroundColor))
+                .frame(width: handleDiameter, height: handleDiameter)
+                .shadow(color: .black.opacity(0.20), radius: 3.5, y: 1)
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            dragState.isDraggingCrosshair ? Color.white.opacity(0.85) : Color.accentColor.opacity(0.85),
+                            lineWidth: 1.5
+                        )
+                )
+
+            Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                .font(.system(size: isCompact ? 9.5 : 11, weight: .bold))
+                .foregroundStyle(dragState.isDraggingCrosshair ? Color.white : Color.accentColor)
+        }
+        .frame(width: handleHitSize, height: handleHitSize)
+        .contentShape(Circle())
+        .help("拖拽十字中心可同时调整左右与上下比例，双击重置为 50%×50%")
+        .accessibilityLabel("十字比例调节手柄")
+        .onTapGesture(count: 2) {
+            draftStore.clear()
+            onResetSplit()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .named("quadCanvas"))
+                .onChanged { value in
+                    dragState.beginDrag(.crosshair)
+                    let rawX = Double((value.location.x - innerRect.minX - visualGap / 2) / max(availW, 1))
+                    let rawY = Double((value.location.y - innerRect.minY - visualGap / 2) / max(availH, 1))
+                    var updated = activeSplit
+                    updated.horizontalRatio = GeometryEngine.snapSplitRatio(
+                        rawX,
+                        minBound: ratioBounds.minHorizontalRatio,
+                        maxBound: ratioBounds.maxHorizontalRatio
+                    )
+                    updated.verticalRatio = GeometryEngine.snapSplitRatio(
+                        rawY,
+                        minBound: ratioBounds.minVerticalRatio,
+                        maxBound: ratioBounds.maxVerticalRatio
+                    )
+                    handleDraftDragUpdate(updated, current: activeSplit)
+                }
+                .onEnded { _ in
+                    finishDraftDrag()
+                }
+        )
+        .onHover { inside in
+            dragState.applyHoverCursor(.openHand, inside: inside)
+        }
+        .offset(x: splitCenterX - handleHitSize / 2, y: splitCenterY - handleHitSize / 2)
+    }
+
+    private func handleDraftDragUpdate(_ updated: SplitConfiguration, current: SplitConfiguration) {
+        guard updated != current else { return }
+        draftStore.update(updated)
+        onLivePreviewSplit?(updated)
+    }
+
+    private func finishDraftDrag() {
+        let finalSplit = draftStore.draftSplit
+        dragState.endDrag()
+        if let finalSplit {
+            onCommitSplit(finalSplit)
+            draftStore.clear()
+        }
+    }
+
+    // MARK: - 3-Column / 2-Column Preview Canvas
+
+    @ViewBuilder
+    private func columnsCanvasBody(
+        roles: [SlotRole],
+        innerRect: CGRect,
+        visualGap: CGFloat,
+        computedSlots: [SlotRole: CGRect]
+    ) -> some View {
+        let count = CGFloat(max(roles.count, 1))
+        let totalGap = visualGap * CGFloat(max(roles.count - 1, 0))
+        let colW = max((innerRect.width - totalGap) / count, 10)
+
+        ForEach(Array(roles.enumerated()), id: \.element) { idx, role in
+            let x = innerRect.minX + CGFloat(idx) * (colW + visualGap)
+            let frame = CGRect(x: x, y: innerRect.minY, width: colW, height: innerRect.height)
+            let app = preset.app(for: role)
+            let isRunning = app.map { runningBundleIDs.contains($0.bundleID) } ?? false
+            QuadSlotCardView(
+                role: role,
+                app: app,
+                isRunning: isRunning,
+                isCompact: isCompact,
+                isSelected: selectedSlot == role,
+                pixelRect: computedSlots[role] ?? .zero,
+                cardSize: frame.size,
+                onTap: onSlotTapped.map { handler in { handler(role) } }
+            )
+            .frame(width: frame.width, height: frame.height)
+            .offset(x: frame.minX, y: frame.minY)
+        }
     }
 }

@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 private final class AppPickerModel: ObservableObject {
     @Published var searchText = ""
     @Published var discoveredApps: [DiscoveredApp] = []
+    @Published var isLoading = false
 }
 
 struct AppPickerSheet: View {
@@ -86,25 +87,36 @@ struct AppPickerSheet: View {
 
             // List
             List {
-                if !runningApps.isEmpty {
-                    Section("正在运行") {
-                        ForEach(runningApps) { app in
-                            appRow(app)
+                if model.isLoading && model.discoveredApps.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在扫描已安装应用…")
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 32)
+                } else {
+                    if !runningApps.isEmpty {
+                        Section("正在运行") {
+                            ForEach(runningApps) { app in
+                                appRow(app)
+                            }
                         }
                     }
-                }
-                if !installedApps.isEmpty {
-                    Section("已安装应用") {
-                        ForEach(installedApps) { app in
-                            appRow(app)
+                    if !installedApps.isEmpty {
+                        Section("已安装应用") {
+                            ForEach(installedApps) { app in
+                                appRow(app)
+                            }
                         }
                     }
-                }
-                if runningApps.isEmpty && installedApps.isEmpty {
-                    Text("没有找到匹配的应用")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 24)
+                    if runningApps.isEmpty && installedApps.isEmpty {
+                        Text("没有找到匹配的应用")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 24)
+                    }
                 }
             }
             .listStyle(.inset)
@@ -118,7 +130,7 @@ struct AppPickerSheet: View {
                     }
                 }
                 Spacer()
-                Text("共 \(model.discoveredApps.count) 个应用")
+                Text(model.isLoading && model.discoveredApps.isEmpty ? "正在加载…" : "共 \(model.discoveredApps.count) 个应用")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -127,7 +139,16 @@ struct AppPickerSheet: View {
         }
         .frame(width: 460, height: 480)
         .onAppear {
-            model.discoveredApps = InstalledAppsCatalog.discoverApps()
+            if let cached = InstalledAppsCatalog.cachedDiscoveredAppsSnapshot() {
+                model.discoveredApps = cached
+                model.isLoading = false
+            } else {
+                model.isLoading = true
+                InstalledAppsCatalog.discoverAppsAsync { apps in
+                    model.discoveredApps = apps
+                    model.isLoading = false
+                }
+            }
         }
     }
 
@@ -140,7 +161,6 @@ struct AppPickerSheet: View {
             HStack(spacing: 10) {
                 Image(nsImage: InstalledAppsCatalog.icon(for: app.binding))
                     .resizable()
-                    .interpolation(.high)
                     .frame(width: 26, height: 26)
 
                 VStack(alignment: .leading, spacing: 2) {

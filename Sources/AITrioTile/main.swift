@@ -81,7 +81,7 @@ func runOneShotCLI(_ opts: CLIOptions) -> Int32 {
     }
 
     let store = ConfigFileStore()
-    let config = store.load().config
+    var config = store.load().config
     let screens = ScreenInspector.currentScreensSync()
     let stageOn = AccessibilityEngine.isStageManagerEnabled()
 
@@ -128,6 +128,8 @@ func runOneShotCLI(_ opts: CLIOptions) -> Int32 {
             allowAutoLaunch: false,
             raiseTiledWindows: false,
             stageManagerEnabled: stageOn,
+            minSizes: config.effectiveMinSizes,
+            enforceMinSizeBounds: config.enforceMinSizeBounds,
             cliDisplayOverride: opts.displayQuery,
             dryRun: true,
             verbose: true
@@ -142,10 +144,32 @@ func runOneShotCLI(_ opts: CLIOptions) -> Int32 {
         allowAutoLaunch: opts.noAutoLaunch ? false : config.autoLaunchMissingApps,
         raiseTiledWindows: config.raiseTiledWindows,
         stageManagerEnabled: stageOn,
+        minSizes: config.effectiveMinSizes,
+        enforceMinSizeBounds: config.enforceMinSizeBounds,
         cliDisplayOverride: opts.displayQuery,
         dryRun: opts.dryRun,
         verbose: opts.verbose || opts.dryRun
     )
+
+    if !opts.dryRun {
+        var learnedChanged = false
+        for r in report.results {
+            guard let actual = r.actualRect else { continue }
+            if r.status == .clampedByMinSize || r.status == .exact {
+                if config.recordObservedWindowSize(
+                    bundleID: r.app.bundleID,
+                    targetRect: r.targetRect,
+                    actualRect: actual,
+                    clampedByMinSize: r.status == .clampedByMinSize
+                ) {
+                    learnedChanged = true
+                }
+            }
+        }
+        if learnedChanged {
+            try? store.save(config.normalized())
+        }
+    }
 
     if !opts.verbose && !opts.dryRun {
         print(report.shortSummary)

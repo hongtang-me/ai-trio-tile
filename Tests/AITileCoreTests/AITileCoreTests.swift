@@ -132,6 +132,105 @@ struct GeometryEngineTests {
         #expect(nudged.x == 1660) // 2560 - 900
         #expect(nudged.y == 689)  // 30 + 1359 - 700
     }
+
+    @Test("QuadRatioBounds enforces exact pixel-safe non-overlapping min sizes on 27G7S-PRO+")
+    func quadRatioBounds27Inch() {
+        let screen = CGRect(x: 0, y: 30, width: 2560, height: 1359)
+        let preset = TilePreset.defaultQuadPreset
+        let bounds = GeometryEngine.computeQuadRatioBounds(
+            for: preset,
+            in: screen,
+            minSizes: AppWindowMinSize.builtInDefaults
+        )
+
+        #expect(!bounds.horizontalOverflow)
+        #expect(!bounds.verticalOverflow)
+        #expect(bounds.leftLimiter?.bundleID == AppBinding.douyin.bundleID)
+        #expect(bounds.rightLimiter?.bundleID == AppBinding.orca.bundleID)
+        #expect(bounds.topLimiter?.bundleID == AppBinding.codex.bundleID)
+        #expect(bounds.bottomLimiter?.bundleID == AppBinding.orca.bundleID)
+
+        // Clamping extreme (0.25, 0.25) gives exact zero-overlap minimum top-left 960x600
+        let clampedMin = bounds.clamp(SplitConfiguration(horizontalRatio: 0.25, verticalRatio: 0.25))
+        let minRects = GeometryEngine.computeQuadRects(in: screen, split: clampedMin)
+        #expect(minRects[.topLeft]?.width == 960)
+        #expect(minRects[.topLeft]?.height == 600)
+        #expect(minRects[.topRight]?.width == 1600)
+        #expect(minRects[.topRight]?.height == 600)
+        #expect(minRects[.bottomLeft]?.height == 759)
+        #expect(minRects[.bottomRight]?.height == 759)
+
+        // Clamping extreme (0.75, 0.75) respects Orca's 700x520 minimum
+        let clampedMax = bounds.clamp(SplitConfiguration(horizontalRatio: 0.75, verticalRatio: 0.75))
+        let maxRects = GeometryEngine.computeQuadRects(in: screen, split: clampedMax)
+        #expect((maxRects[.bottomRight]?.width ?? 0) >= 700)
+        #expect((maxRects[.bottomRight]?.height ?? 0) >= 520)
+
+        // Feedback message names the blocking apps
+        let msg = bounds.limitFeedback(rawHorizontal: 0.25, rawVertical: 0.28)
+        #expect(msg?.contains("抖音") == true)
+        #expect(msg?.contains("Codex") == true)
+    }
+
+    @Test("QuadRatioBounds tightens with gap/padding and handles small-screen overflow safely")
+    func quadRatioBoundsGapAndOverflow() {
+        let screen = CGRect(x: 0, y: 30, width: 2560, height: 1359)
+        var gappedPreset = TilePreset.defaultQuadPreset
+        gappedPreset.split = SplitConfiguration(horizontalRatio: 0.25, verticalRatio: 0.25, gap: 16, outerPadding: 16)
+        let gappedBounds = GeometryEngine.computeQuadRatioBounds(
+            for: gappedPreset,
+            in: screen,
+            minSizes: AppWindowMinSize.builtInDefaults
+        )
+        let rects = GeometryEngine.computeQuadRects(in: screen, split: gappedBounds.clamp(gappedPreset.split))
+        #expect((rects[.topLeft]?.width ?? 0) >= 960)
+        #expect((rects[.topRight]?.height ?? 0) >= 600)
+
+        // Built-in 14" Retina (1512x949): 960+700 > 1512 and 600+520 > 949 -> overflow flagged, valid range preserved
+        let smallScreen = CGRect(x: 0, y: 33, width: 1512, height: 949)
+        let overflowBounds = GeometryEngine.computeQuadRatioBounds(
+            for: TilePreset.defaultQuadPreset,
+            in: smallScreen,
+            minSizes: AppWindowMinSize.builtInDefaults
+        )
+        #expect(overflowBounds.horizontalOverflow)
+        #expect(overflowBounds.verticalOverflow)
+        #expect(overflowBounds.minHorizontalRatio <= overflowBounds.maxHorizontalRatio)
+        #expect(overflowBounds.minVerticalRatio <= overflowBounds.maxVerticalRatio)
+    }
+
+    @Test("snapSplitRatio preserves fine 0.002 precision, gentle 50% magnetic detent, and exact edge snaps")
+    func smoothRatioSnappingAndDetent() {
+        // Fine 0.002 (0.2%) precision avoids coarse 1% stair-stepping
+        let fine1 = GeometryEngine.snapSplitRatio(0.4237, minBound: 0.25, maxBound: 0.75)
+        #expect(abs(fine1 - 0.424) < 1e-9)
+        let fine2 = GeometryEngine.snapSplitRatio(0.6171, minBound: 0.25, maxBound: 0.75)
+        #expect(abs(fine2 - 0.618) < 1e-9)
+
+        // Gentle magnetic detent within +-0.010 around 50%
+        #expect(GeometryEngine.snapSplitRatio(0.492, minBound: 0.25, maxBound: 0.75) == 0.5)
+        #expect(GeometryEngine.snapSplitRatio(0.508, minBound: 0.25, maxBound: 0.75) == 0.5)
+
+        // Outside +-0.010 of 50%, stays smoothly off-center without snapping
+        let offCenterLow = GeometryEngine.snapSplitRatio(0.486, minBound: 0.25, maxBound: 0.75)
+        #expect(abs(offCenterLow - 0.486) < 1e-9)
+        let offCenterHigh = GeometryEngine.snapSplitRatio(0.514, minBound: 0.25, maxBound: 0.75)
+        #expect(abs(offCenterHigh - 0.514) < 1e-9)
+
+        // Exact edge snapping to non-0.002-aligned min/max bounds
+        #expect(GeometryEngine.snapSplitRatio(0.377, minBound: 0.375, maxBound: 0.7266) == 0.375)
+        #expect(GeometryEngine.snapSplitRatio(0.724, minBound: 0.375, maxBound: 0.7266) == 0.7266)
+        #expect(GeometryEngine.snapSplitRatio(0.10, minBound: 0.375, maxBound: 0.7266) == 0.375)
+        #expect(GeometryEngine.snapSplitRatio(0.95, minBound: 0.375, maxBound: 0.7266) == 0.7266)
+
+        // When 0.5 lies outside [minBound, maxBound], center detent never violates bounds
+        let shifted = GeometryEngine.snapSplitRatio(0.505, minBound: 0.55, maxBound: 0.75)
+        #expect(shifted == 0.55)
+
+        // Non-finite inputs clamp safely
+        #expect(GeometryEngine.snapSplitRatio(.nan, minBound: 0.375, maxBound: 0.7266) == 0.5)
+        #expect(GeometryEngine.snapSplitRatio(.infinity, minBound: 0.55, maxBound: 0.75) == 0.55)
+    }
 }
 
 @Suite("Multi-Display Coordinate Conversion & Display Resolution")
@@ -339,6 +438,59 @@ struct PresetStoreAndMigrationTests {
         try Data("{not valid json".utf8).write(to: fileURL)
         let recovered = store.load()
         #expect(recovered.config == AppConfig.defaultConfig)
+    }
+
+    @Test("Auto-learning records clamped min sizes, self-heals on smaller exact placements, and decodes older v2 JSON")
+    func minSizeLearningAndV2BackwardCompat() throws {
+        var cfg = AppConfig.defaultConfig
+
+        // Learn a brand-new third-party app's min width & height when clamped
+        let didLearn = cfg.recordObservedWindowSize(
+            bundleID: "com.example.heavyapp",
+            targetRect: CGRect(x: 0, y: 0, width: 640, height: 400),
+            actualRect: CGRect(x: 0, y: 0, width: 880, height: 540),
+            clampedByMinSize: true
+        )
+        #expect(didLearn)
+        #expect(cfg.effectiveMinSizes["com.example.heavyapp"] == AppWindowMinSize(minWidth: 880, minHeight: 540))
+
+        // If the app later accepts a smaller exact width, learned minWidth self-heals
+        let didRelax = cfg.recordObservedWindowSize(
+            bundleID: "com.example.heavyapp",
+            targetRect: CGRect(x: 0, y: 0, width: 720, height: 560),
+            actualRect: CGRect(x: 0, y: 0, width: 720, height: 560),
+            clampedByMinSize: false
+        )
+        #expect(didRelax)
+        #expect(cfg.learnedMinSizes["com.example.heavyapp"] == AppWindowMinSize(minWidth: 0, minHeight: 540))
+
+        // Older v2 JSON missing `enforceMinSizeBounds` and `learnedMinSizes` decodes cleanly with defaults
+        let olderV2JSON = """
+        {
+          "schemaVersion": 2,
+          "activePresetID": "11111111-1111-4111-8111-111111111101",
+          "presets": [],
+          "autoLaunchMissingApps": true,
+          "autoTileOnDisplayChange": true,
+          "displayChangeDebounceSeconds": 1.5,
+          "autoTileOnAppLaunch": false,
+          "launchAtLogin": false,
+          "raiseTiledWindows": true
+        }
+        """.data(using: .utf8)!
+        let (decoded, migrated) = try ConfigCodec.decodeAndMigrate(data: olderV2JSON)
+        #expect(!migrated)
+        #expect(decoded.enforceMinSizeBounds == true)
+        #expect(decoded.liveResizeWhileDragging == false)
+        #expect(decoded.learnedMinSizes.isEmpty)
+
+        // Explicit liveResizeWhileDragging=true round-trips cleanly while default remains false
+        #expect(AppConfig.defaultConfig.liveResizeWhileDragging == false)
+        var liveCfg = AppConfig.defaultConfig
+        liveCfg.liveResizeWhileDragging = true
+        let liveData = try ConfigCodec.encode(liveCfg)
+        let (decodedLive, _) = try ConfigCodec.decodeAndMigrate(data: liveData)
+        #expect(decodedLive.liveResizeWhileDragging == true)
     }
 
     @Test("Switching preset layout mode preserves existing bound apps")

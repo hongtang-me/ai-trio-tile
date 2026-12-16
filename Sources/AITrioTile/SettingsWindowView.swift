@@ -33,9 +33,173 @@ private final class SettingsUIState: ObservableObject {
     @Published var pickingSlotRole: SlotRole?
     @Published var confirmResetAll = false
 
+    // Non-@Published shared draft store so 160Hz canvas/slider drags never rebuild SettingsWindowView
+    let draftStore = SplitDraftStore()
+
     init(activePresetID: UUID, initialTab: SettingsTab = .presets) {
         self.selectedPresetID = activePresetID
         self.selectedTab = initialTab
+    }
+}
+
+@MainActor
+private final class SettingsSliderEditTracker: ObservableObject {
+    var isEditing = false
+}
+
+private struct SettingsSplitReadoutView: View {
+    let committedSplit: SplitConfiguration
+    @ObservedObject var draftStore: SplitDraftStore
+
+    var body: some View {
+        let activeSplit = draftStore.draftSplit ?? committedSplit
+        let hPct = Int(round(activeSplit.horizontalRatio * 100))
+        let vPct = Int(round(activeSplit.verticalRatio * 100))
+        Text("左右 \(hPct)%:\(100 - hPct)% · 上下 \(vPct)%:\(100 - vPct)%")
+            .font(.system(size: 11.5).monospacedDigit())
+            .foregroundStyle(.secondary)
+    }
+}
+
+private struct SettingsFineTuneSlidersView: View {
+    let layoutMode: LayoutMode
+    let committedSplit: SplitConfiguration
+    let bounds: GeometryEngine.QuadRatioBounds
+    @ObservedObject var draftStore: SplitDraftStore
+    var onLivePreviewSplit: (SplitConfiguration) -> Void
+    var onCommitSplit: (SplitConfiguration) -> Void
+
+    @StateObject private var editTracker = SettingsSliderEditTracker()
+
+    private var activeSplit: SplitConfiguration {
+        draftStore.draftSplit ?? committedSplit
+    }
+
+    private func handleSliderChange(_ updated: SplitConfiguration) {
+        guard updated != activeSplit else { return }
+        if editTracker.isEditing {
+            draftStore.update(updated)
+            onLivePreviewSplit(updated)
+        } else {
+            onCommitSplit(updated)
+            draftStore.clear()
+        }
+    }
+
+    private func handleEditingChanged(_ editing: Bool) {
+        editTracker.isEditing = editing
+        if !editing, let finalSplit = draftStore.draftSplit {
+            onCommitSplit(finalSplit)
+            draftStore.clear()
+        }
+    }
+
+    var body: some View {
+        let current = activeSplit
+        let hRange = bounds.minHorizontalRatio...max(bounds.maxHorizontalRatio, bounds.minHorizontalRatio + 0.001)
+        let vRange = bounds.minVerticalRatio...max(bounds.maxVerticalRatio, bounds.minVerticalRatio + 0.001)
+
+        VStack(alignment: .leading, spacing: 10) {
+            if layoutMode == .quad2x2 {
+                HStack(spacing: 10) {
+                    Text("左右比例")
+                        .frame(width: 68, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.horizontalRatio },
+                            set: { val in
+                                var s = current
+                                s.horizontalRatio = GeometryEngine.snapSplitRatio(
+                                    val,
+                                    minBound: bounds.minHorizontalRatio,
+                                    maxBound: bounds.maxHorizontalRatio
+                                )
+                                handleSliderChange(s)
+                            }
+                        ),
+                        in: hRange,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .disabled(!bounds.canAdjustHorizontal)
+                    let hPct = Int(round(current.horizontalRatio * 100))
+                    Text("\(hPct)% / \(100 - hPct)%")
+                        .font(.system(size: 12).monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(width: 78, alignment: .trailing)
+                }
+
+                HStack(spacing: 10) {
+                    Text("上下比例")
+                        .frame(width: 68, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.verticalRatio },
+                            set: { val in
+                                var s = current
+                                s.verticalRatio = GeometryEngine.snapSplitRatio(
+                                    val,
+                                    minBound: bounds.minVerticalRatio,
+                                    maxBound: bounds.maxVerticalRatio
+                                )
+                                handleSliderChange(s)
+                            }
+                        ),
+                        in: vRange,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .disabled(!bounds.canAdjustVertical)
+                    let vPct = Int(round(current.verticalRatio * 100))
+                    Text("\(vPct)% / \(100 - vPct)%")
+                        .font(.system(size: 12).monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(width: 78, alignment: .trailing)
+                }
+            }
+
+            HStack(spacing: 18) {
+                HStack(spacing: 8) {
+                    Text("窗口间距")
+                        .frame(width: 68, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.gap },
+                            set: { val in
+                                var s = current
+                                s.gap = val.rounded()
+                                handleSliderChange(s)
+                            }
+                        ),
+                        in: SplitConfiguration.minGap...SplitConfiguration.maxGap,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    Text("\(Int(current.gap)) pt")
+                        .font(.system(size: 12).monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(width: 44, alignment: .trailing)
+                }
+
+                HStack(spacing: 8) {
+                    Text("屏幕边距")
+                        .frame(width: 60, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.outerPadding },
+                            set: { val in
+                                var s = current
+                                s.outerPadding = val.rounded()
+                                handleSliderChange(s)
+                            }
+                        ),
+                        in: SplitConfiguration.minOuterPadding...SplitConfiguration.maxOuterPadding,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    Text("\(Int(current.outerPadding)) pt")
+                        .font(.system(size: 12).monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(width: 44, alignment: .trailing)
+                }
+            }
+        }
     }
 }
 
@@ -85,12 +249,23 @@ struct SettingsWindowView: View {
         }
         .frame(minWidth: 780, minHeight: 560)
         .onAppear {
-            coordinator.refreshSystemState()
+            coordinator.refreshLightweightState()
+            if ui.selectedTab == .general {
+                coordinator.refreshLoginItemStatusAsync()
+            }
             ui.selectedPresetID = coordinator.config.activePresetID
             if let slot = initialSlotToEdit {
                 ui.selectedTab = .presets
                 ui.pickingSlotRole = slot
                 initialSlotToEdit = nil
+            }
+        }
+        .onChange(of: ui.selectedPresetID) { _ in
+            ui.draftStore.clear()
+        }
+        .onChange(of: ui.selectedTab) { newTab in
+            if newTab == .general {
+                coordinator.refreshLoginItemStatusAsync()
             }
         }
         .onChange(of: initialSlotToEdit) { newSlot in
@@ -280,6 +455,10 @@ struct SettingsWindowView: View {
         let resolvedDisp = coordinator.resolvedDisplay(for: preset)
         let previewRect = resolvedDisp?.axVisibleRect ?? CGRect(x: 0, y: 0, width: 2560, height: 1440)
         let isActive = preset.id == coordinator.config.activePresetID
+        let bounds = coordinator.ratioBounds(for: preset)
+        let activeSplit = (coordinator.config.enforceMinSizeBounds && preset.layoutMode == .quad2x2)
+            ? bounds.clamp(preset.split)
+            : preset.split.clamped()
 
         VStack(alignment: .leading, spacing: 16) {
             // Top bar: Name, Layout Mode, Activate & Tile buttons
@@ -345,15 +524,11 @@ struct SettingsWindowView: View {
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
                     if preset.layoutMode == .quad2x2 {
-                        let hPct = Int(round(preset.split.horizontalRatio * 100))
-                        let vPct = Int(round(preset.split.verticalRatio * 100))
-                        Text("左右 \(hPct)%:\(100 - hPct)% · 上下 \(vPct)%:\(100 - vPct)%")
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        SettingsSplitReadoutView(committedSplit: activeSplit, draftStore: ui.draftStore)
                     }
                 }
 
-                Text("拖拽十字分割线可实时调节比例，双击中心点重置 50%×50%，点击任意格位可更换绑定应用。")
+                Text("拖拽十字分割线可平滑调节比例（自动贴合应用最小尺寸防重叠），松手即精准排布，双击中心点重置 50%×50%，点击任意格位可更换绑定应用。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
 
@@ -363,11 +538,17 @@ struct SettingsWindowView: View {
                     runningBundleIDs: coordinator.runningBundleIDs,
                     isCompact: false,
                     canvasHeight: 260,
-                    onSplitChanged: { updatedSplit in
-                        coordinator.updateSplit(updatedSplit, for: preset.id)
+                    ratioBounds: bounds,
+                    draftStore: ui.draftStore,
+                    onLivePreviewSplit: isActive ? { updatedSplit in
+                        coordinator.previewLiveSplit(updatedSplit, for: preset.id)
+                    } : nil,
+                    onCommitSplit: { finalSplit in
+                        coordinator.commitSplit(finalSplit, for: preset.id, applyToWindows: isActive)
                     },
                     onResetSplit: {
-                        coordinator.resetSplit(for: preset.id)
+                        ui.draftStore.clear()
+                        coordinator.resetSplit(for: preset.id, liveApply: isActive)
                     },
                     onSlotTapped: { role in
                         ui.pickingSlotRole = role
@@ -377,110 +558,77 @@ struct SettingsWindowView: View {
 
             // Split Ratios & Spacing Card
             GroupBox("分割比例与间距") {
-                VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 10) {
+                    SettingsFineTuneSlidersView(
+                        layoutMode: preset.layoutMode,
+                        committedSplit: activeSplit,
+                        bounds: bounds,
+                        draftStore: ui.draftStore,
+                        onLivePreviewSplit: { updatedSplit in
+                            if isActive {
+                                coordinator.previewLiveSplit(updatedSplit, for: preset.id)
+                            }
+                        },
+                        onCommitSplit: { finalSplit in
+                            coordinator.commitSplit(finalSplit, for: preset.id, applyToWindows: isActive)
+                        }
+                    )
+
                     if preset.layoutMode == .quad2x2 {
-                        HStack(spacing: 10) {
-                            Text("左右比例")
-                                .frame(width: 68, alignment: .leading)
-                            Slider(
-                                value: Binding(
-                                    get: { preset.split.horizontalRatio },
-                                    set: { val in
-                                        var s = preset.split
-                                        s.horizontalRatio = (val * 100).rounded() / 100
-                                        coordinator.updateSplit(s, for: preset.id)
-                                    }
-                                ),
-                                in: SplitConfiguration.minRatio...SplitConfiguration.maxRatio
-                            )
-                            let hPct = Int(round(preset.split.horizontalRatio * 100))
-                            Text("\(hPct)% / \(100 - hPct)%")
-                                .font(.system(size: 12).monospacedDigit())
-                                .fixedSize(horizontal: true, vertical: false)
-                                .frame(width: 78, alignment: .trailing)
-                        }
+                        Divider()
 
-                        HStack(spacing: 10) {
-                            Text("上下比例")
-                                .frame(width: 68, alignment: .leading)
-                            Slider(
-                                value: Binding(
-                                    get: { preset.split.verticalRatio },
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("按应用最小尺寸自动限位（防窗口重叠）")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text(minSizeBoundsSummary(bounds))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { coordinator.config.enforceMinSizeBounds },
                                     set: { val in
-                                        var s = preset.split
-                                        s.verticalRatio = (val * 100).rounded() / 100
-                                        coordinator.updateSplit(s, for: preset.id)
+                                        guard coordinator.config.enforceMinSizeBounds != val else { return }
+                                        coordinator.config.enforceMinSizeBounds = val
+                                        coordinator.persistConfig(immediate: true)
                                     }
-                                ),
-                                in: SplitConfiguration.minRatio...SplitConfiguration.maxRatio
+                                )
                             )
-                            let vPct = Int(round(preset.split.verticalRatio * 100))
-                            Text("\(vPct)% / \(100 - vPct)%")
-                                .font(.system(size: 12).monospacedDigit())
-                                .fixedSize(horizontal: true, vertical: false)
-                                .frame(width: 78, alignment: .trailing)
-                        }
-                    }
-
-                    HStack(spacing: 18) {
-                        HStack(spacing: 8) {
-                            Text("窗口间距")
-                                .frame(width: 68, alignment: .leading)
-                            Slider(
-                                value: Binding(
-                                    get: { preset.split.gap },
-                                    set: { val in
-                                        var s = preset.split
-                                        s.gap = val.rounded()
-                                        coordinator.updateSplit(s, for: preset.id)
-                                    }
-                                ),
-                                in: SplitConfiguration.minGap...SplitConfiguration.maxGap
-                            )
-                            Text("\(Int(preset.split.gap)) pt")
-                                .font(.system(size: 12).monospacedDigit())
-                                .fixedSize(horizontal: true, vertical: false)
-                                .frame(width: 44, alignment: .trailing)
-                        }
-
-                        HStack(spacing: 8) {
-                            Text("屏幕边距")
-                                .frame(width: 60, alignment: .leading)
-                            Slider(
-                                value: Binding(
-                                    get: { preset.split.outerPadding },
-                                    set: { val in
-                                        var s = preset.split
-                                        s.outerPadding = val.rounded()
-                                        coordinator.updateSplit(s, for: preset.id)
-                                    }
-                                ),
-                                in: SplitConfiguration.minOuterPadding...SplitConfiguration.maxOuterPadding
-                            )
-                            Text("\(Int(preset.split.outerPadding)) pt")
-                                .font(.system(size: 12).monospacedDigit())
-                                .fixedSize(horizontal: true, vertical: false)
-                                .frame(width: 44, alignment: .trailing)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel("按应用最小尺寸自动限位")
                         }
                     }
 
                     HStack {
                         if preset.layoutMode == .quad2x2 {
                             Button("一键重置为 50% × 50%") {
-                                coordinator.resetSplit(for: preset.id)
+                                ui.draftStore.clear()
+                                coordinator.resetSplit(for: preset.id, liveApply: isActive)
                             }
                             .controlSize(.small)
-                            .disabled(preset.split.horizontalRatio == 0.5 && preset.split.verticalRatio == 0.5)
+                            .disabled(abs(activeSplit.horizontalRatio - 0.5) < 0.002 && abs(activeSplit.verticalRatio - 0.5) < 0.002)
+                        }
+                        if !coordinator.config.learnedMinSizes.isEmpty {
+                            Button("清除已学习最小尺寸 (\(coordinator.config.learnedMinSizes.count))") {
+                                coordinator.clearLearnedMinSizes()
+                            }
+                            .controlSize(.small)
                         }
                         Spacer()
                         Button("清零间距与边距") {
-                            var s = preset.split
+                            var s = activeSplit
                             s.gap = 0
                             s.outerPadding = 0
-                            coordinator.updateSplit(s, for: preset.id)
+                            ui.draftStore.clear()
+                            coordinator.commitSplit(s, for: preset.id, applyToWindows: isActive)
                         }
                         .controlSize(.small)
-                        .disabled(preset.split.gap == 0 && preset.split.outerPadding == 0)
+                        .disabled(activeSplit.gap == 0 && activeSplit.outerPadding == 0)
                     }
                 }
                 .padding(8)
@@ -570,7 +718,6 @@ struct SettingsWindowView: View {
                             if let app = slot.app {
                                 Image(nsImage: InstalledAppsCatalog.icon(for: app))
                                     .resizable()
-                                    .interpolation(.high)
                                     .frame(width: 24, height: 24)
 
                                 VStack(alignment: .leading, spacing: 1) {
@@ -625,6 +772,26 @@ struct SettingsWindowView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    private func minSizeBoundsSummary(_ bounds: GeometryEngine.QuadRatioBounds) -> String {
+        if !coordinator.config.enforceMinSizeBounds {
+            return "已关闭限位：可自由拖拽至 25%~75%，若超出应用最小长宽可能出现窗口重叠。"
+        }
+        if bounds.horizontalOverflow || bounds.verticalOverflow {
+            return "当前屏幕可用区小于应用最小尺寸总和，部分窗口可能重叠。"
+        }
+        let minH = Int(round(bounds.minHorizontalRatio * 100))
+        let maxH = Int(round(bounds.maxHorizontalRatio * 100))
+        let minV = Int(round(bounds.minVerticalRatio * 100))
+        let maxV = Int(round(bounds.maxVerticalRatio * 100))
+        var details: [String] = []
+        if let l = bounds.leftLimiter { details.append("\(l.appLabel)宽≥\(Int(round(l.requiredPoints)))") }
+        if let r = bounds.rightLimiter { details.append("\(r.appLabel)宽≥\(Int(round(r.requiredPoints)))") }
+        if let t = bounds.topLimiter { details.append("\(t.appLabel)高≥\(Int(round(t.requiredPoints)))") }
+        if let b = bounds.bottomLimiter { details.append("\(b.appLabel)高≥\(Int(round(b.requiredPoints)))") }
+        let suffix = details.isEmpty ? "" : "（" + details.joined(separator: "，") + "）"
+        return "当前屏幕安全范围：左右 \(minH)%–\(maxH)% · 上下 \(minV)%–\(maxV)%\(suffix)"
     }
 
     private func displayPickerTag(for pref: DisplayPreference) -> String {
@@ -831,6 +998,7 @@ struct SettingsWindowView: View {
                                 isOn: Binding(
                                     get: { coordinator.config.raiseTiledWindows },
                                     set: { val in
+                                        guard coordinator.config.raiseTiledWindows != val else { return }
                                         coordinator.config.raiseTiledWindows = val
                                         coordinator.persistConfig(immediate: true)
                                     }
@@ -840,6 +1008,34 @@ struct SettingsWindowView: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .accessibilityLabel("排布完成后将目标窗口置于前台")
+                        }
+
+                        Divider()
+
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("拖拽分割线时实时联动窗口")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("默认关闭（最丝滑）：拖拽画布与滑块时仅极速跟手预览，松手瞬间精准排布桌面窗口；开启后拖拽期间同步缩放各窗口。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { coordinator.config.liveResizeWhileDragging },
+                                    set: { val in
+                                        guard coordinator.config.liveResizeWhileDragging != val else { return }
+                                        coordinator.config.liveResizeWhileDragging = val
+                                        coordinator.persistConfig(immediate: true)
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel("拖拽分割线时实时联动窗口")
                         }
                     }
                     .padding(10)

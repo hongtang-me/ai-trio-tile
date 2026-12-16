@@ -1,6 +1,11 @@
 import Foundation
 import ServiceManagement
 
+struct LoginItemSnapshot: Equatable, Sendable {
+    let isEnabled: Bool
+    let statusDescription: String
+}
+
 enum LoginItemManager {
     static var status: SMAppService.Status {
         SMAppService.mainApp.status
@@ -11,7 +16,21 @@ enum LoginItemManager {
     }
 
     static var statusDescription: String {
-        switch SMAppService.mainApp.status {
+        description(for: SMAppService.mainApp.status)
+    }
+
+    /// Reads `SMAppService.mainApp.status` once and derives both enabled state and localized description.
+    /// Safe to invoke on a background queue to keep synchronous XPC off the main thread.
+    static func currentSnapshot() -> LoginItemSnapshot {
+        let current = SMAppService.mainApp.status
+        return LoginItemSnapshot(
+            isEnabled: current == .enabled,
+            statusDescription: description(for: current)
+        )
+    }
+
+    static func description(for status: SMAppService.Status) -> String {
+        switch status {
         case .enabled:
             return "已开启开机自启"
         case .requiresApproval:
@@ -26,14 +45,14 @@ enum LoginItemManager {
     }
 
     @discardableResult
-    static func setEnabled(_ enabled: Bool) -> Result<Bool, Error> {
+    static func setEnabled(_ enabled: Bool) -> Result<LoginItemSnapshot, Error> {
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            return .success(SMAppService.mainApp.status == .enabled)
+            return .success(currentSnapshot())
         } catch {
             return .failure(error)
         }

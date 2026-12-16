@@ -137,6 +137,343 @@ enum ScreenInspector {
     }
 }
 
+// MARK: - Lightweight Coalesced Live Resize Engine (Zero Focus Steal / Zero Backlog)
+
+struct LiveResizeTarget: Sendable {
+    let role: SlotRole
+    let bundleID: String
+    let label: String
+    let targetRect: CGRect
+}
+
+struct LiveResizeObservation: Sendable {
+    let bundleID: String
+    let targetRect: CGRect
+    let actualRect: CGRect
+    let clampedByMinSize: Bool
+}
+
+/// Applies real-time window frame updates on a dedicated serial queue while the user drags
+/// the canvas crosshair or fine-tune sliders. Never calls `activate()` or `launch()`, so the
+/// menu bar `NSPopover` stays open and responsive throughout the drag.
+final class LiveResizeController: @unchecked Sendable {
+    private struct Request: Sendable {
+        let targets: [LiveResizeTarget]
+        let screenRect: CGRect
+        let settle: Bool
+        let onSettled: (@Sendable ([LiveResizeObservation]) -> Void)?
+    }
+
+    private struct CachedWindow {
+        let window: AXUIElement
+        let axApp: AXUIElement?
+        let hadEnhancedUI: Bool
+        var lastFrame: CGRect
+    }
+
+    private let queue = DispatchQueue(label: "io.github.hongtang-me.ai-trio-tile.live-resize", qos: .userInteractive)
+    private let lock = NSLock()
+    private let throttleInterval: CFAbsoluteTime = 0.075 // ~13.3 Hz coalesced updates to protect 5K@160Hz compositor
+
+    // Cross-thread state guarded by `lock`
+    private var pendingRequest: Request?
+    private var isScheduled = false
+    private var lastApplyTime: CFAbsoluteTime = 0
+
+    // Strictly confined to `queue`
+    private var cachedWindows: [String: CachedWindow] = [:]
+    private var unavailableBundleIDs: Set<String> = []
+    private var sessionAXTrusted: Bool?
+
+    func enqueue(
+        targets: [LiveResizeTarget],
+        screenRect: CGRect,
+        settle: Bool,
+        onSettled: (@Sendable ([LiveResizeObservation]) -> Void)? = nil
+    ) {
+        guard !targets.isEmpty else { return }
+
+        var shouldSchedule = false
+        var delay: TimeInterval = 0
+
+        lock.lock()
+        // Always overwrite any stale non-settle frame with the latest cursor position;
+        // preserve settle completion callback if a settle is already queued.
+        let mergedSettle = settle || (pendingRequest?.settle ?? false)
+        let mergedCallback = onSettled ?? pendingRequest?.onSettled
+        pendingRequest = Request(
+            targets: targets,
+            screenRect: screenRect,
+            settle: mergedSettle,
+            onSettled: mergedCallback
+        )
+        if !isScheduled {
+            isScheduled = true
+            shouldSchedule = true
+            if mergedSettle {
+                delay = 0
+            } else {
+                let elapsed = CFAbsoluteTimeGetCurrent() - lastApplyTime
+                delay = max(0, throttleInterval - elapsed)
+            }
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            if delay <= 0.001 {
+                queue.async { [weak self] in
+                    self?.drainLoop()
+                }
+            } else {
+                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.drainLoop()
+                }
+            }
+        }
+    }
+
+    func cancelSession() {
+        lock.lock()
+        pendingRequest = nil
+        lock.unlock()
+        queue.async { [weak self] in
+            self?.endSessionOnQueue()
+        }
+    }
+
+    private func drainLoop() {
+        lock.lock()
+        guard let req = pendingRequest else {
+            isScheduled = false
+            lock.unlock()
+            return
+        }
+        pendingRequest = nil
+        lastApplyTime = CFAbsoluteTimeGetCurrent()
+        lock.unlock()
+
+        applyRequestOnQueue(req)
+
+        var nextDelay: TimeInterval?
+        lock.lock()
+        if let next = pendingRequest {
+            if next.settle {
+                nextDelay = 0
+            } else {
+                let elapsed = CFAbsoluteTimeGetCurrent() - lastApplyTime
+                nextDelay = max(0, throttleInterval - elapsed)
+            }
+        } else {
+            isScheduled = false
+        }
+        lock.unlock()
+
+        if let delay = nextDelay {
+            if delay <= 0.001 {
+                queue.async { [weak self] in
+                    self?.drainLoop()
+                }
+            } else {
+                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.drainLoop()
+                }
+            }
+        }
+    }
+
+    private func cachedWindowOnQueue(for bundleID: String) -> CachedWindow? {
+        if let existing = cachedWindows[bundleID] {
+            return existing
+        }
+        if unavailableBundleIDs.contains(bundleID) {
+            return nil
+        }
+
+        let binding = AppBinding(label: bundleID, bundleID: bundleID, fallbackPath: "")
+        guard let running = AccessibilityEngine.runningApplication(for: binding),
+              !running.isHidden,
+              let win = AccessibilityEngine.bestStandardWindow(for: running) else {
+            unavailableBundleIDs.insert(bundleID)
+            return nil
+        }
+        // During silent live drag, never touch minimized or full-screen windows
+        if AccessibilityEngine.axBool(win, kAXMinimizedAttribute as String) == true {
+            unavailableBundleIDs.insert(bundleID)
+            return nil
+        }
+        if AccessibilityEngine.axBool(win, "AXFullScreen") == true {
+            unavailableBundleIDs.insert(bundleID)
+            return nil
+        }
+        guard let frame = AccessibilityEngine.axFrame(win) else {
+            unavailableBundleIDs.insert(bundleID)
+            return nil
+        }
+
+        let axApp = AXUIElementCreateApplication(running.processIdentifier)
+        let hadEnhancedUI = AccessibilityEngine.axBool(axApp, "AXEnhancedUserInterface") ?? false
+        if hadEnhancedUI {
+            AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+        }
+
+        let entry = CachedWindow(window: win, axApp: axApp, hadEnhancedUI: hadEnhancedUI, lastFrame: frame)
+        cachedWindows[bundleID] = entry
+        return entry
+    }
+
+    @discardableResult
+    private func applySinglePass(window: AXUIElement, currentFrame: CGRect, targetRect: CGRect, screenRect: CGRect) -> AXError {
+        let delta = GeometryEngine.FrameDelta(actual: currentFrame, target: targetRect)
+        guard delta.maxDelta >= 1.0 else { return .success }
+
+        let center = CGPoint(x: currentFrame.midX, y: currentFrame.midY)
+        let crossDisplay = !screenRect.contains(center)
+        let shrinking = targetRect.width < currentFrame.width - 1.0 || targetRect.height < currentFrame.height - 1.0
+
+        if crossDisplay {
+            let e1 = AccessibilityEngine.setAXPoint(window, targetRect.origin)
+            let e2 = AccessibilityEngine.setAXSize(window, targetRect.size)
+            return e1 != .success ? e1 : e2
+        } else if shrinking {
+            // Shrink first so bottom-edge windows never jam off the bottom of the screen/Dock
+            let e1 = AccessibilityEngine.setAXSize(window, targetRect.size)
+            let e2 = AccessibilityEngine.setAXPoint(window, targetRect.origin)
+            return e1 != .success ? e1 : e2
+        } else {
+            let e1 = AccessibilityEngine.setAXPoint(window, targetRect.origin)
+            let e2 = AccessibilityEngine.setAXSize(window, targetRect.size)
+            return e1 != .success ? e1 : e2
+        }
+    }
+
+    private func applyRequestOnQueue(_ req: Request) {
+        let trusted: Bool
+        if let cachedTrust = sessionAXTrusted {
+            trusted = cachedTrust
+        } else {
+            let nowTrusted = AccessibilityEngine.isTrusted(prompt: false)
+            sessionAXTrusted = nowTrusted
+            trusted = nowTrusted
+        }
+        guard trusted else {
+            if req.settle { endSessionOnQueue() }
+            return
+        }
+
+        if req.settle {
+            // Re-probe any previously unavailable windows once on drag release / instant commit
+            unavailableBundleIDs.removeAll()
+        }
+
+        var activeWindows: [(LiveResizeTarget, AXUIElement)] = []
+        for target in req.targets {
+            guard var cached = cachedWindowOnQueue(for: target.bundleID) else { continue }
+            var err = applySinglePass(
+                window: cached.window,
+                currentFrame: cached.lastFrame,
+                targetRect: target.targetRect,
+                screenRect: req.screenRect
+            )
+            // If cached handle went stale (window closed/reopened), drop and re-resolve once
+            if err == .invalidUIElement || err == .cannotComplete {
+                if cached.hadEnhancedUI, let axApp = cached.axApp {
+                    AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                }
+                cachedWindows.removeValue(forKey: target.bundleID)
+                unavailableBundleIDs.remove(target.bundleID)
+                guard let refreshed = cachedWindowOnQueue(for: target.bundleID) else { continue }
+                cached = refreshed
+                err = applySinglePass(
+                    window: cached.window,
+                    currentFrame: cached.lastFrame,
+                    targetRect: target.targetRect,
+                    screenRect: req.screenRect
+                )
+            }
+            if err == .success {
+                cached.lastFrame = target.targetRect
+                cachedWindows[target.bundleID] = cached
+            }
+            activeWindows.append((target, cached.window))
+        }
+
+        guard req.settle else { return }
+
+        // Final verification & bounded correction passes on drag release / Reset 50%
+        Thread.sleep(forTimeInterval: 0.06)
+        var observations: [LiveResizeObservation] = []
+
+        for (target, win) in activeWindows {
+            guard var actual = AccessibilityEngine.axFrame(win) else { continue }
+            var delta = GeometryEngine.FrameDelta(actual: actual, target: target.targetRect)
+            var retries = 0
+            while retries < 2 && delta.maxDelta > 4.0 {
+                retries += 1
+                AccessibilityEngine.setAXSize(win, target.targetRect.size)
+                Thread.sleep(forTimeInterval: 0.025)
+                AccessibilityEngine.setAXPoint(win, target.targetRect.origin)
+                Thread.sleep(forTimeInterval: 0.025)
+                AccessibilityEngine.setAXSize(win, target.targetRect.size)
+                Thread.sleep(forTimeInterval: 0.05)
+                if let reRead = AccessibilityEngine.axFrame(win) {
+                    actual = reRead
+                    delta = GeometryEngine.FrameDelta(actual: actual, target: target.targetRect)
+                } else {
+                    break
+                }
+            }
+
+            let wider = actual.width > target.targetRect.width + 6.0
+            let taller = actual.height > target.targetRect.height + 6.0
+            if wider || taller {
+                if actual.maxX > req.screenRect.maxX + 2.0 || actual.maxY > req.screenRect.maxY + 2.0 {
+                    let nudged = GeometryEngine.clampedOriginInsideScreen(
+                        actualSize: actual.size,
+                        targetOrigin: target.targetRect.origin,
+                        screenRect: req.screenRect
+                    )
+                    AccessibilityEngine.setAXPoint(win, nudged)
+                    Thread.sleep(forTimeInterval: 0.04)
+                    if let nudgedRect = AccessibilityEngine.axFrame(win) {
+                        actual = nudgedRect
+                    }
+                }
+                observations.append(
+                    LiveResizeObservation(
+                        bundleID: target.bundleID,
+                        targetRect: target.targetRect,
+                        actualRect: actual,
+                        clampedByMinSize: true
+                    )
+                )
+            } else if delta.maxDelta <= 6.0 {
+                observations.append(
+                    LiveResizeObservation(
+                        bundleID: target.bundleID,
+                        targetRect: target.targetRect,
+                        actualRect: actual,
+                        clampedByMinSize: false
+                    )
+                )
+            }
+        }
+
+        endSessionOnQueue()
+        req.onSettled?(observations)
+    }
+
+    private func endSessionOnQueue() {
+        for cached in cachedWindows.values {
+            if cached.hadEnhancedUI, let axApp = cached.axApp {
+                AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
+        }
+        cachedWindows.removeAll()
+        unavailableBundleIDs.removeAll()
+        sessionAXTrusted = nil
+    }
+}
+
 // MARK: - Accessibility Engine
 
 enum AccessibilityEngine {

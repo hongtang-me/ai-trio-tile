@@ -376,6 +376,31 @@ public struct TilePreset: Codable, Equatable, Hashable, Sendable, Identifiable {
     ]
 }
 
+// MARK: - App Window Minimum Size Constraints
+
+public struct AppWindowMinSize: Codable, Equatable, Hashable, Sendable {
+    public var minWidth: Double
+    public var minHeight: Double
+
+    public init(minWidth: Double = 0, minHeight: Double = 0) {
+        self.minWidth = minWidth.isFinite ? max(0, round(minWidth)) : 0
+        self.minHeight = minHeight.isFinite ? max(0, round(minHeight)) : 0
+    }
+
+    public var isEmpty: Bool {
+        minWidth <= 0 && minHeight <= 0
+    }
+
+    /// Empirically verified minimum window dimensions on macOS for built-in default apps.
+    /// A value of 0 on either axis means "no known minimum yet" (auto-learned if clamped at runtime).
+    public static let builtInDefaults: [String: AppWindowMinSize] = [
+        AppBinding.douyin.bundleID: AppWindowMinSize(minWidth: 960, minHeight: 590),
+        AppBinding.codex.bundleID: AppWindowMinSize(minWidth: 0, minHeight: 600),
+        AppBinding.orca.bundleID: AppWindowMinSize(minWidth: 700, minHeight: 520),
+        AppBinding.antigravity.bundleID: AppWindowMinSize(minWidth: 400, minHeight: 270),
+    ]
+}
+
 // MARK: - App Configuration
 
 public struct AppConfig: Codable, Equatable, Sendable {
@@ -391,6 +416,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var autoTileOnAppLaunch: Bool
     public var launchAtLogin: Bool
     public var raiseTiledWindows: Bool
+    public var enforceMinSizeBounds: Bool
+    public var liveResizeWhileDragging: Bool
+    public var learnedMinSizes: [String: AppWindowMinSize]
 
     public init(
         schemaVersion: Int = AppConfig.currentSchemaVersion,
@@ -402,7 +430,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         displayChangeDebounceSeconds: Double = 1.5,
         autoTileOnAppLaunch: Bool = false,
         launchAtLogin: Bool = false,
-        raiseTiledWindows: Bool = true
+        raiseTiledWindows: Bool = true,
+        enforceMinSizeBounds: Bool = true,
+        liveResizeWhileDragging: Bool = false,
+        learnedMinSizes: [String: AppWindowMinSize] = [:]
     ) {
         self.schemaVersion = schemaVersion
         self.activePresetID = activePresetID
@@ -414,12 +445,115 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.autoTileOnAppLaunch = autoTileOnAppLaunch
         self.launchAtLogin = launchAtLogin
         self.raiseTiledWindows = raiseTiledWindows
+        self.enforceMinSizeBounds = enforceMinSizeBounds
+        self.liveResizeWhileDragging = liveResizeWhileDragging
+        self.learnedMinSizes = learnedMinSizes
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case activePresetID
+        case presets
+        case globalHotkey
+        case autoLaunchMissingApps
+        case autoTileOnDisplayChange
+        case displayChangeDebounceSeconds
+        case autoTileOnAppLaunch
+        case launchAtLogin
+        case raiseTiledWindows
+        case enforceMinSizeBounds
+        case liveResizeWhileDragging
+        case learnedMinSizes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        self.activePresetID = try c.decodeIfPresent(UUID.self, forKey: .activePresetID) ?? TilePreset.defaultQuadID
+        self.presets = try c.decodeIfPresent([TilePreset].self, forKey: .presets) ?? TilePreset.builtInDefaults
+        self.globalHotkey = try c.decodeIfPresent(HotkeyCombo.self, forKey: .globalHotkey)
+        self.autoLaunchMissingApps = try c.decodeIfPresent(Bool.self, forKey: .autoLaunchMissingApps) ?? true
+        self.autoTileOnDisplayChange = try c.decodeIfPresent(Bool.self, forKey: .autoTileOnDisplayChange) ?? true
+        let debounce = try c.decodeIfPresent(Double.self, forKey: .displayChangeDebounceSeconds) ?? 1.5
+        self.displayChangeDebounceSeconds = debounce.isFinite ? min(max(debounce, 0.5), 5.0) : 1.5
+        self.autoTileOnAppLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoTileOnAppLaunch) ?? false
+        self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.raiseTiledWindows = try c.decodeIfPresent(Bool.self, forKey: .raiseTiledWindows) ?? true
+        self.enforceMinSizeBounds = try c.decodeIfPresent(Bool.self, forKey: .enforceMinSizeBounds) ?? true
+        self.liveResizeWhileDragging = try c.decodeIfPresent(Bool.self, forKey: .liveResizeWhileDragging) ?? false
+        self.learnedMinSizes = try c.decodeIfPresent([String: AppWindowMinSize].self, forKey: .learnedMinSizes) ?? [:]
     }
 
     public static let defaultConfig = AppConfig()
 
     public var activePreset: TilePreset {
         presets.first(where: { $0.id == activePresetID }) ?? presets.first ?? .defaultQuadPreset
+    }
+
+    /// Built-in verified app minimum sizes overlaid with runtime-learned observations.
+    public var effectiveMinSizes: [String: AppWindowMinSize] {
+        var merged = AppWindowMinSize.builtInDefaults
+        for (bundleID, learned) in learnedMinSizes {
+            if let existing = merged[bundleID] {
+                merged[bundleID] = AppWindowMinSize(
+                    minWidth: learned.minWidth > 0 ? learned.minWidth : existing.minWidth,
+                    minHeight: learned.minHeight > 0 ? learned.minHeight : existing.minHeight
+                )
+            } else if !learned.isEmpty {
+                merged[bundleID] = learned
+            }
+        }
+        return merged
+    }
+
+    /// Updates `learnedMinSizes` from a single observed placement result.
+    /// Returns `true` if `learnedMinSizes` changed.
+    @discardableResult
+    public mutating func recordObservedWindowSize(
+        bundleID: String,
+        targetRect: CGRect,
+        actualRect: CGRect,
+        clampedByMinSize: Bool
+    ) -> Bool {
+        let existingEffective = effectiveMinSizes[bundleID] ?? AppWindowMinSize()
+        var currentLearned = learnedMinSizes[bundleID] ?? AppWindowMinSize()
+        var changed = false
+
+        if clampedByMinSize {
+            if actualRect.width > targetRect.width + 6.0 {
+                let observedW = round(actualRect.width)
+                if observedW >= 200 && observedW <= 2200 && abs(observedW - existingEffective.minWidth) >= 2.0 {
+                    currentLearned.minWidth = observedW
+                    changed = true
+                }
+            }
+            if actualRect.height > targetRect.height + 6.0 {
+                let observedH = round(actualRect.height)
+                if observedH >= 160 && observedH <= 1600 && abs(observedH - existingEffective.minHeight) >= 2.0 {
+                    currentLearned.minHeight = observedH
+                    changed = true
+                }
+            }
+        } else {
+            // Self-heal overly strict learned values when a window cleanly accepts a smaller exact size
+            if currentLearned.minWidth > 0 && actualRect.width + 6.0 < currentLearned.minWidth {
+                currentLearned.minWidth = 0
+                changed = true
+            }
+            if currentLearned.minHeight > 0 && actualRect.height + 6.0 < currentLearned.minHeight {
+                currentLearned.minHeight = 0
+                changed = true
+            }
+        }
+
+        if changed {
+            if currentLearned.isEmpty {
+                learnedMinSizes.removeValue(forKey: bundleID)
+            } else {
+                learnedMinSizes[bundleID] = currentLearned
+            }
+        }
+        return changed
     }
 
     public func normalized() -> AppConfig {
@@ -437,6 +571,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         } else {
             copy.displayChangeDebounceSeconds = min(max(copy.displayChangeDebounceSeconds, 0.5), 5.0)
         }
+        copy.learnedMinSizes = copy.learnedMinSizes.filter { !$0.key.isEmpty && !$0.value.isEmpty }
         return copy
     }
 }

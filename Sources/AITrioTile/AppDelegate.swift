@@ -30,6 +30,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         updateStatusItemIcon(for: coordinator.activePreset.layoutMode)
         writeLaunchDiagnosticLog()
+
+        // Pre-warm pre-downsampled 64x64 icon cache for the active preset so even the very first
+        // popover open is 100% cache-hit with zero LaunchServices/IconServices stall.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for slot in self.coordinator.activePreset.slots {
+                if let app = slot.app {
+                    _ = InstalledAppsCatalog.icon(for: app)
+                }
+            }
+        }
     }
 
     private func writeLaunchDiagnosticLog() {
@@ -127,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func showPopover() {
         guard let button = statusItem.button else { return }
-        coordinator.refreshSystemState()
+        coordinator.refreshLightweightState()
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
@@ -142,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showContextMenu() {
-        coordinator.refreshSystemState()
+        coordinator.refreshLightweightState()
         let menu = NSMenu()
 
         let active = coordinator.activePreset

@@ -6,10 +6,314 @@ import SwiftUI
 private final class MenuBarPopoverUIState: ObservableObject {
     @Published var showFineTune: Bool
     @Published var showResultDetails: Bool
+    @Published var editingSlot: SlotRole?
+    @Published var appSearchText: String = ""
+    @Published var runningApps: [RunningAppItem] = []
+    @Published var isLoadingRunningApps: Bool = false
 
-    init(showFineTune: Bool = false, showResultDetails: Bool = false) {
+    // Non-@Published shared draft store so 160Hz canvas/slider drags never trigger MenuBarPopoverView.body rebuilds
+    let draftStore = SplitDraftStore()
+    var runningAppsGeneration: Int = 0
+
+    init(
+        showFineTune: Bool = false,
+        showResultDetails: Bool = false,
+        editingSlot: SlotRole? = nil
+    ) {
         self.showFineTune = showFineTune
         self.showResultDetails = showResultDetails
+        self.editingSlot = editingSlot
+    }
+}
+
+@MainActor
+private final class RowHoverState: ObservableObject {
+    @Published var isHovered = false
+}
+
+@MainActor
+private final class SliderEditTracker: ObservableObject {
+    var isEditing = false
+}
+
+/// Leaf view for a single running app row so hover transitions redraw ONLY the hovered row
+/// instead of rebuilding the entire popover or canvas.
+private struct RunningAppRowView: View {
+    let item: RunningAppItem
+    let isCurrent: Bool
+    let otherRole: SlotRole?
+    var onSelect: () -> Void
+
+    @StateObject private var hoverState = RowHoverState()
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                Image(nsImage: InstalledAppsCatalog.icon(for: item.binding))
+                    .resizable()
+                    .frame(width: 20, height: 20)
+
+                Text(item.label)
+                    .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                if isCurrent {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.accentColor)
+                } else if let otherRole {
+                    Text("在\(otherRole.displayName) · 互换")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                } else {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(item.windowState == .onScreen ? Color.green : (item.windowState == .openWindow ? Color.secondary.opacity(0.65) : Color.secondary.opacity(0.3)))
+                            .frame(width: 5.5, height: 5.5)
+                        Text(item.windowState.shortLabel)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isCurrent
+                            ? Color.accentColor.opacity(0.14)
+                            : (hoverState.isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if hoverState.isHovered != inside {
+                hoverState.isHovered = inside
+            }
+        }
+    }
+}
+
+/// Leaf status bar below the canvas that observes `draftStore` so ratio text & Reset button stay
+/// 100% live during 160Hz drags without invalidating `MenuBarPopoverView.body`.
+private struct PopoverSplitStatusRowView: View {
+    let layoutMode: LayoutMode
+    let committedSplit: SplitConfiguration
+    let showFineTune: Bool
+    @ObservedObject var draftStore: SplitDraftStore
+    var onToggleFineTune: () -> Void
+    var onReset: () -> Void
+
+    var body: some View {
+        let activeSplit = draftStore.draftSplit ?? committedSplit
+        HStack(spacing: 6) {
+            if layoutMode == .quad2x2 {
+                let hPct = Int(round(activeSplit.horizontalRatio * 100))
+                let vPct = Int(round(activeSplit.verticalRatio * 100))
+                Text("左右 \(hPct)%:\(100 - hPct)%")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Text("·")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                Text("上下 \(vPct)%:\(100 - vPct)%")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                let cols = layoutMode == .threeColumns ? 3 : 2
+                Text("\(cols) 列等宽 · 间距 \(Int(activeSplit.gap)) pt · 边距 \(Int(activeSplit.outerPadding)) pt")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 6)
+
+            Button(action: onToggleFineTune) {
+                Label(
+                    showFineTune ? "收起" : "精调",
+                    systemImage: showFineTune ? "chevron.up" : "slider.horizontal.3"
+                )
+                .font(.system(size: 11))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            if layoutMode == .quad2x2 {
+                Button("重置 50%", action: onReset)
+                    .font(.system(size: 11))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(abs(activeSplit.horizontalRatio - 0.5) < 0.002 && abs(activeSplit.verticalRatio - 0.5) < 0.002)
+            }
+        }
+    }
+}
+
+/// Fine-tune sliders observing `draftStore` so dragging sliders updates only the canvas, readout,
+/// and sliders at 160Hz, committing to `TilingCoordinator` once on release.
+private struct PopoverFineTuneControlsView: View {
+    let layoutMode: LayoutMode
+    let committedSplit: SplitConfiguration
+    let bounds: GeometryEngine.QuadRatioBounds
+    @ObservedObject var draftStore: SplitDraftStore
+    var onLivePreviewSplit: (SplitConfiguration) -> Void
+    var onCommitSplit: (SplitConfiguration) -> Void
+
+    @StateObject private var editTracker = SliderEditTracker()
+
+    private var activeSplit: SplitConfiguration {
+        draftStore.draftSplit ?? committedSplit
+    }
+
+    private func handleSliderChange(_ updated: SplitConfiguration) {
+        guard updated != activeSplit else { return }
+        if editTracker.isEditing {
+            draftStore.update(updated)
+            onLivePreviewSplit(updated)
+        } else {
+            onCommitSplit(updated)
+            draftStore.clear()
+        }
+    }
+
+    private func handleEditingChanged(_ editing: Bool) {
+        editTracker.isEditing = editing
+        if !editing, let finalSplit = draftStore.draftSplit {
+            onCommitSplit(finalSplit)
+            draftStore.clear()
+        }
+    }
+
+    var body: some View {
+        let current = activeSplit
+        let hRange = bounds.minHorizontalRatio...max(bounds.maxHorizontalRatio, bounds.minHorizontalRatio + 0.001)
+        let vRange = bounds.minVerticalRatio...max(bounds.maxVerticalRatio, bounds.minVerticalRatio + 0.001)
+
+        VStack(alignment: .leading, spacing: 7) {
+            if layoutMode == .quad2x2 {
+                HStack(spacing: 8) {
+                    Text("左右")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.horizontalRatio },
+                            set: { val in
+                                var s = current
+                                s.horizontalRatio = GeometryEngine.snapSplitRatio(
+                                    val,
+                                    minBound: bounds.minHorizontalRatio,
+                                    maxBound: bounds.maxHorizontalRatio
+                                )
+                                handleSliderChange(s)
+                            }
+                        ),
+                        in: hRange,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .controlSize(.small)
+                    .disabled(!bounds.canAdjustHorizontal)
+                    Text("\(Int(round(current.horizontalRatio * 100)))%")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .frame(width: 36, alignment: .trailing)
+                }
+
+                HStack(spacing: 8) {
+                    Text("上下")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.verticalRatio },
+                            set: { val in
+                                var s = current
+                                s.verticalRatio = GeometryEngine.snapSplitRatio(
+                                    val,
+                                    minBound: bounds.minVerticalRatio,
+                                    maxBound: bounds.maxVerticalRatio
+                                )
+                                handleSliderChange(s)
+                            }
+                        ),
+                        in: vRange,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .controlSize(.small)
+                    .disabled(!bounds.canAdjustVertical)
+                    Text("\(Int(round(current.verticalRatio * 100)))%")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .frame(width: 36, alignment: .trailing)
+                }
+            }
+
+            HStack(spacing: 14) {
+                HStack(spacing: 6) {
+                    Text("间距")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Slider(
+                        value: Binding(
+                            get: { current.gap },
+                            set: { val in
+                                var s = current
+                                s.gap = val.rounded()
+                                handleSliderChange(s)
+                            }
+                        ),
+                        in: 0...32,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .controlSize(.small)
+                    Text("\(Int(current.gap))")
+                        .font(.system(size: 11).monospacedDigit())
+                        .frame(width: 22, alignment: .trailing)
+                }
+
+                HStack(spacing: 6) {
+                    Text("边距")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Slider(
+                        value: Binding(
+                            get: { current.outerPadding },
+                            set: { val in
+                                var s = current
+                                s.outerPadding = val.rounded()
+                                handleSliderChange(s)
+                            }
+                        ),
+                        in: 0...32,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .controlSize(.small)
+                    Text("\(Int(current.outerPadding))")
+                        .font(.system(size: 11).monospacedDigit())
+                        .frame(width: 22, alignment: .trailing)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
+        )
     }
 }
 
@@ -24,6 +328,7 @@ struct MenuBarPopoverView: View {
         coordinator: TilingCoordinator,
         initialShowFineTune: Bool = false,
         initialShowResultDetails: Bool = false,
+        initialEditingSlot: SlotRole? = nil,
         onOpenSettings: @escaping (SlotRole?) -> Void,
         onQuit: @escaping () -> Void
     ) {
@@ -33,7 +338,8 @@ struct MenuBarPopoverView: View {
         self._ui = StateObject(
             wrappedValue: MenuBarPopoverUIState(
                 showFineTune: initialShowFineTune,
-                showResultDetails: initialShowResultDetails
+                showResultDetails: initialShowResultDetails,
+                editingSlot: initialEditingSlot
             )
         )
     }
@@ -44,6 +350,23 @@ struct MenuBarPopoverView: View {
 
     private var resolvedDisplay: ResolvedDisplay? {
         coordinator.activeResolvedDisplay
+    }
+
+    private func loadRunningAppsAsync() {
+        ui.runningAppsGeneration += 1
+        let generation = ui.runningAppsGeneration
+        if ui.runningApps.isEmpty {
+            ui.isLoadingRunningApps = true
+        }
+        InstalledAppsCatalog.discoverRunningAppsAsync { items in
+            guard ui.runningAppsGeneration == generation else { return }
+            if ui.runningApps != items {
+                ui.runningApps = items
+            }
+            if ui.isLoadingRunningApps {
+                ui.isLoadingRunningApps = false
+            }
+        }
     }
 
     var body: some View {
@@ -69,7 +392,19 @@ struct MenuBarPopoverView: View {
         .padding(16)
         .frame(width: 400)
         .onAppear {
-            coordinator.refreshSystemState()
+            if ui.editingSlot != nil {
+                loadRunningAppsAsync()
+            }
+        }
+        .onChange(of: coordinator.runningBundleIDs) { _ in
+            if ui.editingSlot != nil {
+                loadRunningAppsAsync()
+            }
+        }
+        .onChange(of: coordinator.config.activePresetID) { _ in
+            ui.draftStore.clear()
+            ui.editingSlot = nil
+            ui.appSearchText = ""
         }
     }
 
@@ -213,180 +548,248 @@ struct MenuBarPopoverView: View {
     // MARK: - Interactive Canvas & Split Controls
 
     private var canvasSection: some View {
+        let currentPreset = preset
         let targetRect = resolvedDisplay?.axVisibleRect ?? CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let bounds = coordinator.ratioBounds(for: currentPreset)
+        let activeSplit = (coordinator.config.enforceMinSizeBounds && currentPreset.layoutMode == .quad2x2)
+            ? bounds.clamp(currentPreset.split)
+            : currentPreset.split.clamped()
+
         return VStack(alignment: .leading, spacing: 10) {
             QuadCanvasView(
-                preset: preset,
+                preset: currentPreset,
                 displayRect: targetRect,
                 runningBundleIDs: coordinator.runningBundleIDs,
                 isCompact: true,
                 canvasHeight: 208,
-                onSplitChanged: { updatedSplit in
-                    coordinator.updateSplit(updatedSplit, for: preset.id)
+                ratioBounds: bounds,
+                selectedSlot: ui.editingSlot,
+                draftStore: ui.draftStore,
+                onLivePreviewSplit: { updatedSplit in
+                    coordinator.previewLiveSplit(updatedSplit, for: currentPreset.id)
+                },
+                onCommitSplit: { finalSplit in
+                    coordinator.commitSplit(finalSplit, for: currentPreset.id, applyToWindows: true)
                 },
                 onResetSplit: {
-                    coordinator.resetSplit(for: preset.id)
+                    ui.draftStore.clear()
+                    coordinator.resetSplit(for: currentPreset.id, liveApply: true)
                 },
                 onSlotTapped: { role in
-                    onOpenSettings(role)
+                    if ui.editingSlot == role {
+                        ui.editingSlot = nil
+                        ui.appSearchText = ""
+                    } else {
+                        ui.showFineTune = false
+                        ui.editingSlot = role
+                        ui.appSearchText = ""
+                        loadRunningAppsAsync()
+                    }
                 }
             )
 
+            PopoverSplitStatusRowView(
+                layoutMode: currentPreset.layoutMode,
+                committedSplit: activeSplit,
+                showFineTune: ui.showFineTune,
+                draftStore: ui.draftStore,
+                onToggleFineTune: {
+                    ui.showFineTune.toggle()
+                    if ui.showFineTune {
+                        ui.editingSlot = nil
+                    }
+                },
+                onReset: {
+                    ui.draftStore.clear()
+                    coordinator.resetSplit(for: currentPreset.id, liveApply: true)
+                }
+            )
+
+            if let editingRole = ui.editingSlot,
+               currentPreset.layoutMode.orderedRoles.contains(editingRole) {
+                inlineRunningAppPicker(for: editingRole)
+            } else if ui.showFineTune {
+                PopoverFineTuneControlsView(
+                    layoutMode: currentPreset.layoutMode,
+                    committedSplit: activeSplit,
+                    bounds: bounds,
+                    draftStore: ui.draftStore,
+                    onLivePreviewSplit: { updatedSplit in
+                        coordinator.previewLiveSplit(updatedSplit, for: currentPreset.id)
+                    },
+                    onCommitSplit: { finalSplit in
+                        coordinator.commitSplit(finalSplit, for: currentPreset.id, applyToWindows: true)
+                    }
+                )
+            }
+        }
+    }
+
+    // MARK: - Inline Running-App Picker (Direct In-Popover Slot Selection)
+
+    private var filteredRunningApps: [RunningAppItem] {
+        let query = ui.appSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return ui.runningApps }
+        return ui.runningApps.filter { item in
+            item.label.localizedCaseInsensitiveContains(query)
+                || item.bundleID.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private func otherSlotRole(for bundleID: String, excluding role: SlotRole) -> SlotRole? {
+        preset.slots.first(where: { $0.role != role && $0.app?.bundleID == bundleID })?.role
+    }
+
+    private func assignRunningApp(_ item: RunningAppItem, to role: SlotRole) {
+        var updated = preset
+        let previousApp = updated.app(for: role)
+        if let existing = updated.slots.first(where: { $0.role != role && $0.app?.bundleID == item.bundleID }) {
+            updated.setApp(previousApp, for: existing.role)
+        }
+        updated.setApp(item.binding, for: role)
+        coordinator.updatePreset(updated)
+    }
+
+    private func inlineRunningAppPicker(for role: SlotRole) -> some View {
+        let currentApp = preset.app(for: role)
+        let items = filteredRunningApps
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // Header
             HStack(spacing: 6) {
-                if preset.layoutMode == .quad2x2 {
-                    let hPct = Int(round(preset.split.horizontalRatio * 100))
-                    let vPct = Int(round(preset.split.verticalRatio * 100))
-                    Text("左右 \(hPct)%:\(100 - hPct)%")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Text("·")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.tertiary)
-                    Text("上下 \(vPct)%:\(100 - vPct)%")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                Text("选择「\(role.displayName)」应用")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                if ui.isLoadingRunningApps && ui.runningApps.isEmpty {
+                    ProgressView()
+                        .controlSize(.mini)
                 } else {
-                    let cols = preset.layoutMode == .threeColumns ? 3 : 2
-                    Text("\(cols) 列等宽 · 间距 \(Int(preset.split.gap)) pt · 边距 \(Int(preset.split.outerPadding)) pt")
-                        .font(.system(size: 11.5).monospacedDigit())
+                    Text("\(ui.runningApps.count) 个已打开")
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer(minLength: 6)
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        ui.showFineTune.toggle()
-                    }
+                    loadRunningAppsAsync()
                 } label: {
-                    Label(
-                        ui.showFineTune ? "收起" : "精调",
-                        systemImage: ui.showFineTune ? "chevron.up" : "slider.horizontal.3"
-                    )
-                    .font(.system(size: 11))
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
                 }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("刷新当前打开的应用列表")
+                .accessibilityLabel("刷新当前打开的应用")
+
+                Button("完成") {
+                    ui.editingSlot = nil
+                    ui.appSearchText = ""
+                }
+                .font(.system(size: 11))
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+            }
 
-                if preset.layoutMode == .quad2x2 {
-                    Button("重置 50%") {
-                        coordinator.resetSplit(for: preset.id)
+            // Search bar
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("搜索当前打开的应用…", text: $ui.appSearchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                if !ui.appSearchText.isEmpty {
+                    Button {
+                        ui.appSearchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .textBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
+            )
+
+            // Scrollable running app list
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    if ui.isLoadingRunningApps && items.isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在读取已打开的应用…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                    } else if items.isEmpty {
+                        Text(ui.runningApps.isEmpty ? "当前没有检测到已打开的常规应用" : "没有匹配的已打开应用")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 24)
+                    } else {
+                        ForEach(items) { item in
+                            RunningAppRowView(
+                                item: item,
+                                isCurrent: currentApp?.bundleID == item.bundleID,
+                                otherRole: otherSlotRole(for: item.bundleID, excluding: role),
+                                onSelect: {
+                                    assignRunningApp(item, to: role)
+                                }
+                            )
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(height: 184)
+
+            Divider()
+
+            // Footer actions
+            HStack {
+                if currentApp != nil {
+                    Button("清空此格位") {
+                        var updated = preset
+                        updated.setApp(nil, for: role)
+                        coordinator.updatePreset(updated)
                     }
                     .font(.system(size: 11))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(preset.split.horizontalRatio == 0.5 && preset.split.verticalRatio == 0.5)
-                }
-            }
-
-            if ui.showFineTune {
-                fineTuneControls
-            }
-        }
-    }
-
-    private var fineTuneControls: some View {
-        VStack(spacing: 7) {
-            if preset.layoutMode == .quad2x2 {
-                HStack(spacing: 8) {
-                    Text("左右")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 30, alignment: .leading)
-                    Slider(
-                        value: Binding(
-                            get: { preset.split.horizontalRatio },
-                            set: { val in
-                                var s = preset.split
-                                s.horizontalRatio = (val * 100).rounded() / 100
-                                coordinator.updateSplit(s, for: preset.id)
-                            }
-                        ),
-                        in: SplitConfiguration.minRatio...SplitConfiguration.maxRatio
-                    )
-                    .controlSize(.small)
-                    Text("\(Int(round(preset.split.horizontalRatio * 100)))%")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .frame(width: 36, alignment: .trailing)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
                 }
 
-                HStack(spacing: 8) {
-                    Text("上下")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 30, alignment: .leading)
-                    Slider(
-                        value: Binding(
-                            get: { preset.split.verticalRatio },
-                            set: { val in
-                                var s = preset.split
-                                s.verticalRatio = (val * 100).rounded() / 100
-                                coordinator.updateSplit(s, for: preset.id)
-                            }
-                        ),
-                        in: SplitConfiguration.minRatio...SplitConfiguration.maxRatio
-                    )
-                    .controlSize(.small)
-                    Text("\(Int(round(preset.split.verticalRatio * 100)))%")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .frame(width: 36, alignment: .trailing)
-                }
-            }
+                Spacer()
 
-            HStack(spacing: 14) {
-                HStack(spacing: 6) {
-                    Text("间距")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Slider(
-                        value: Binding(
-                            get: { preset.split.gap },
-                            set: { val in
-                                var s = preset.split
-                                s.gap = val.rounded()
-                                coordinator.updateSplit(s, for: preset.id)
-                            }
-                        ),
-                        in: 0...32
-                    )
-                    .controlSize(.small)
-                    Text("\(Int(preset.split.gap))")
-                        .font(.system(size: 11).monospacedDigit())
-                        .frame(width: 22, alignment: .trailing)
+                Button("选择未打开的应用…") {
+                    ui.editingSlot = nil
+                    onOpenSettings(role)
                 }
-
-                HStack(spacing: 6) {
-                    Text("边距")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Slider(
-                        value: Binding(
-                            get: { preset.split.outerPadding },
-                            set: { val in
-                                var s = preset.split
-                                s.outerPadding = val.rounded()
-                                coordinator.updateSplit(s, for: preset.id)
-                            }
-                        ),
-                        in: 0...32
-                    )
-                    .controlSize(.small)
-                    Text("\(Int(preset.split.outerPadding))")
-                        .font(.system(size: 11).monospacedDigit())
-                        .frame(width: 22, alignment: .trailing)
-                }
+                .font(.system(size: 11))
+                .buttonStyle(.borderless)
+                .foregroundStyle(Color.accentColor)
             }
         }
         .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.82))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 1)
         )
     }
 
@@ -403,6 +806,8 @@ struct MenuBarPopoverView: View {
     private var primaryActionSection: some View {
         VStack(alignment: .leading, spacing: 7) {
             Button {
+                ui.editingSlot = nil
+                ui.appSearchText = ""
                 coordinator.tileActivePreset()
             } label: {
                 HStack(spacing: 8) {
@@ -435,9 +840,7 @@ struct MenuBarPopoverView: View {
             if let report = coordinator.lastReport {
                 VStack(alignment: .leading, spacing: 5) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            ui.showResultDetails.toggle()
-                        }
+                        ui.showResultDetails.toggle()
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: report.axTrusted && report.placedCount == report.totalCount ? "checkmark.circle.fill" : "info.circle.fill")
@@ -508,6 +911,7 @@ struct MenuBarPopoverView: View {
                     isOn: Binding(
                         get: { coordinator.config.autoLaunchMissingApps },
                         set: { newVal in
+                            guard coordinator.config.autoLaunchMissingApps != newVal else { return }
                             coordinator.config.autoLaunchMissingApps = newVal
                             coordinator.persistConfig(immediate: true)
                         }
@@ -534,6 +938,7 @@ struct MenuBarPopoverView: View {
                     isOn: Binding(
                         get: { coordinator.config.autoTileOnDisplayChange },
                         set: { newVal in
+                            guard coordinator.config.autoTileOnDisplayChange != newVal else { return }
                             coordinator.config.autoTileOnDisplayChange = newVal
                             coordinator.persistConfig(immediate: true)
                         }

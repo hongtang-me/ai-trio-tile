@@ -25,6 +25,8 @@ enum UIPreviewRenderer {
         try? store.save(.defaultConfig)
 
         let coordinator = TilingCoordinator(store: store, registerHotkeys: false)
+        // Warm installed app cache so AppPickerSheet preview renders populated rows immediately
+        _ = InstalledAppsCatalog.discoverApps()
         let previewDisplay = coordinator.activeResolvedDisplay
         let sampleRect = previewDisplay?.axVisibleRect ?? CGRect(x: 0, y: 30, width: 2560, height: 1359)
         let sampleSlots = GeometryEngine.computeQuadRects(in: sampleRect, split: .balanced)
@@ -196,6 +198,89 @@ enum UIPreviewRenderer {
                 print("Rendered \(outputURL.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
             } catch {
                 fputs("Failed to render \(job.name): \(error)\n", stderr)
+                allOK = false
+            }
+        }
+
+        // Render a min-size clamped corner state (e.g. Douyin pushed as small as safely possible: 960x600)
+        coordinator.selectPreset(TilePreset.defaultQuadID)
+        coordinator.updateSplit(SplitConfiguration(horizontalRatio: 0.25, verticalRatio: 0.25), for: TilePreset.defaultQuadID)
+        let clampedSlots = GeometryEngine.computeQuadRects(
+            in: sampleRect,
+            split: coordinator.effectiveSplit(for: coordinator.activePreset)
+        )
+        let clampedResults: [WindowPlacementResult] = coordinator.activePreset.slots.compactMap { slot in
+            guard let appBinding = slot.app, let rect = clampedSlots[slot.role] else { return nil }
+            return WindowPlacementResult(
+                role: slot.role,
+                app: appBinding,
+                targetRect: rect,
+                beforeRect: rect,
+                actualRect: rect,
+                status: .exact,
+                attempts: 1,
+                crossDisplayMoved: false,
+                note: nil
+            )
+        }
+        coordinator.injectPreviewState(
+            axTrusted: true,
+            lastReport: TilingRunReport(
+                timestamp: Date(),
+                presetID: TilePreset.defaultQuadID,
+                presetName: TilePreset.defaultQuadPreset.name,
+                resolvedDisplay: previewDisplay,
+                axTrusted: true,
+                stageManagerEnabled: false,
+                results: clampedResults,
+                errorMessage: nil
+            )
+        )
+        let minLimitURL = dirURL.appendingPathComponent("popover-minlimit-dark.png")
+        do {
+            let measured = try renderView(
+                AnyView(
+                    MenuBarPopoverView(
+                        coordinator: coordinator,
+                        initialShowFineTune: true,
+                        onOpenSettings: { _ in },
+                        onQuit: {}
+                    )
+                ),
+                fixedSize: nil,
+                appearanceName: .darkAqua,
+                popoverCard: true,
+                to: minLimitURL
+            )
+            print("Rendered \(minLimitURL.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
+        } catch {
+            fputs("Failed to render popover-minlimit-dark.png: \(error)\n", stderr)
+            allOK = false
+        }
+
+        // Render inline running-app slot picker state (Dark & Light)
+        coordinator.selectPreset(TilePreset.defaultQuadID)
+        coordinator.resetSplit(for: TilePreset.defaultQuadID)
+        for (name, appearance) in [("popover-slot-picker-dark.png", NSAppearance.Name.darkAqua), ("popover-slot-picker-light.png", NSAppearance.Name.aqua)] {
+            let url = dirURL.appendingPathComponent(name)
+            do {
+                let measured = try renderView(
+                    AnyView(
+                        MenuBarPopoverView(
+                            coordinator: coordinator,
+                            initialEditingSlot: .topLeft,
+                            onOpenSettings: { _ in },
+                            onQuit: {}
+                        )
+                    ),
+                    fixedSize: nil,
+                    appearanceName: appearance,
+                    popoverCard: true,
+                    to: url
+                )
+                print("Rendered \(url.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
+            } catch {
+                fputs("Failed to render \(name): \(error)\n", stderr)
                 allOK = false
             }
         }

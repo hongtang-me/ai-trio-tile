@@ -1,4 +1,4 @@
-# AI Trio Tile / AI Quad Tile (v2.0)
+# AI Trio Tile / AI Quad Tile (v2.1)
 
 English | [简体中文](./README_ZH.md)
 
@@ -7,7 +7,7 @@ English | [简体中文](./README_ZH.md)
 [![Swift](https://img.shields.io/badge/Swift-Zero%20Dependencies-F05138?logo=swift&logoColor=white)](#build-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-A **zero-dependency, native macOS Menu Bar window tiler** upgraded from the original 3-column utility to a **full 2×2 quad-screen & multi-preset workspace manager** — featuring an interactive cross-split ratio canvas, multi-scene presets, customizable global shortcuts, Electron/Chromium-hardened Accessibility placement, Stage Manager compatibility, and debounced display-change auto-tiling.
+A **zero-dependency, native macOS Menu Bar window tiler** upgraded from the original 3-column utility to a **full 2×2 quad-screen & multi-preset workspace manager** — featuring a 160Hz-smooth interactive cross-split ratio canvas, offline local habit learning & smart recommendations, multi-scene presets, customizable global shortcuts, Electron/Chromium-hardened Accessibility placement, Stage Manager compatibility, and debounced display-change auto-tiling.
 
 <p align="center">
   <img src="./assets/preview-icon.png" width="144" alt="AI Trio Tile App Icon" />
@@ -27,6 +27,12 @@ A **zero-dependency, native macOS Menu Bar window tiler** upgraded from the orig
   - Accurate AppKit (bottom-left) to Accessibility (top-left) multi-display coordinate conversion using each monitor's `visibleFrame`.
   - Tuned for Electron / Chromium / modern desktop apps: positions first then resizes, supports cross-display moves, retries on min-size/scale bounce, avoids tiny floating/sheet popups (`AXStandardWindow` preference), and preserves Stage Manager group merging.
   - Non-blocking background auto-launch & window readiness polling.
+- **Local Offline Habit Learning & Smart Recommendations (v2.1)**:
+  - Pure local storage (`~/Library/Application Support/AITrioTile/habits.json`), strictly recording only app Bundle IDs, layout slots, ratios, display keys, and time buckets — **never reads window titles or private content**.
+  - **14-day exponential decay** (500-event rolling cap, `< 1 ms` inference) powering contextual **"✨ 猜你想要"** layout suggestions (weighted Jaccard + display + time bucket, with positive/negative and 60s regret feedback), per-slot **"猜你想放 Top-3"** & duplicate-free optimal **"智能补位"**, and conditional **"黄金比例"** memory per app combination.
+  - Restrained by design: hides recommendations when your active preset already matches, and lets you toggle learning, toggle low-frequency passive window observation, or clear all learned data anytime in Settings.
+- **160Hz-Smooth Architecture**:
+  - Pre-downsampled 64×64 icon cache, isolated drag draft state & leaf hover views, zero main-thread disk I/O, and `0.0%` idle CPU usage.
 - **Global Shortcuts & Restrained Automation**:
   - Native Carbon global hotkey (default `⌃⌥⌘4`, customizable globally and per preset — no Input Monitoring permission needed).
   - Debounced auto-re-tile on display plug/unplug (`NSApplication.didChangeScreenParametersNotification`, only re-tiles running windows) and opt-in app-launch auto-tiling.

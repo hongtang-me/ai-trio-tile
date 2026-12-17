@@ -230,6 +230,167 @@ struct GeometryEngineTests {
         // Non-finite inputs clamp safely
         #expect(GeometryEngine.snapSplitRatio(.nan, minBound: 0.375, maxBound: 0.7266) == 0.5)
         #expect(GeometryEngine.snapSplitRatio(.infinity, minBound: 0.55, maxBound: 0.75) == 0.55)
+
+        // Custom detent targets for 3-column dividers (1/3 and 2/3)
+        let snapFirst = GeometryEngine.snapSplitRatio(
+            0.338,
+            minBound: 0.15,
+            maxBound: 0.70,
+            detentTarget: SplitConfiguration.defaultThreeColumnFirstRatio
+        )
+        #expect(abs(snapFirst - SplitConfiguration.defaultThreeColumnFirstRatio) < 1e-9)
+
+        let snapSecond = GeometryEngine.snapSplitRatio(
+            0.661,
+            minBound: 0.30,
+            maxBound: 0.85,
+            detentTarget: SplitConfiguration.defaultThreeColumnSecondRatio
+        )
+        #expect(abs(snapSecond - SplitConfiguration.defaultThreeColumnSecondRatio) < 1e-9)
+    }
+
+    @Test("Custom 2-column and 3-column ratios compute zero-drift pixel-aligned rects while equal thirds preserves v1 remainder")
+    func customColumnSplitRects() {
+        let screen = CGRect(x: 0, y: 30, width: 2560, height: 1359)
+
+        // 2-column asymmetric ratio without gap
+        let duoSplit = SplitConfiguration(horizontalRatio: 0.38)
+        let duoRects = GeometryEngine.computeSlotRects(for: .twoColumns, split: duoSplit, in: screen)
+        let duoLeft = try! #require(duoRects[.left])
+        let duoRight = try! #require(duoRects[.right])
+        #expect(duoLeft == CGRect(x: 0, y: 30, width: 973, height: 1359))
+        #expect(duoRight == CGRect(x: 973, y: 30, width: 1587, height: 1359))
+        #expect(duoLeft.width + duoRight.width == screen.width)
+        #expect(duoRight.maxX == screen.maxX)
+
+        // 2-column asymmetric ratio with gap & outer padding
+        let duoGapped = GeometryEngine.computeSlotRects(
+            for: .twoColumns,
+            split: SplitConfiguration(horizontalRatio: 0.62, gap: 12, outerPadding: 16),
+            in: screen
+        )
+        let gL = try! #require(duoGapped[.left])
+        let gR = try! #require(duoGapped[.right])
+        #expect(gL.minX == 16)
+        #expect(gR.minX - gL.maxX == 12)
+        #expect(gR.maxX == screen.maxX - 16)
+        #expect(gL.height == screen.height - 32)
+
+        // 3-column equal-thirds default preserves exact v1 853/854/853 remainder distribution
+        let equalTrio = GeometryEngine.computeSlotRects(for: .threeColumns, split: .balanced, in: screen)
+        #expect(equalTrio[.left]?.width == 853)
+        #expect(equalTrio[.center]?.width == 854)
+        #expect(equalTrio[.right]?.width == 853)
+        #expect(equalTrio[.right]?.maxX == screen.maxX)
+
+        // 3-column custom ratios (25% : 45% : 30%) with zero drift
+        let customTrioSplit = SplitConfiguration(
+            threeColumnFirstRatio: 0.25,
+            threeColumnSecondRatio: 0.70,
+            gap: 10,
+            outerPadding: 12
+        )
+        let trioRects = GeometryEngine.computeSlotRects(for: .threeColumns, split: customTrioSplit, in: screen)
+        let tL = try! #require(trioRects[.left])
+        let tC = try! #require(trioRects[.center])
+        let tR = try! #require(trioRects[.right])
+        #expect(tL.minX == 12)
+        #expect(tC.minX - tL.maxX == 10)
+        #expect(tR.minX - tC.maxX == 10)
+        #expect(tR.maxX == screen.maxX - 12)
+        #expect(tL.width + tC.width + tR.width + 20 + 24 == screen.width)
+        #expect(customTrioSplit.threeColumnPercentages() == (left: 25, center: 45, right: 30))
+        #expect(SplitConfiguration.balanced.threeColumnPercentages() == (left: 33, center: 34, right: 33))
+
+        // Out-of-order / extreme 3-column ratios clamp safely so every column >= 15%
+        let invalidTrio = SplitConfiguration(threeColumnFirstRatio: 0.65, threeColumnSecondRatio: 0.40)
+        #expect(invalidTrio.threeColumnFirstRatio >= 0.15)
+        #expect(invalidTrio.threeColumnSecondRatio - invalidTrio.threeColumnFirstRatio >= 0.15 - 1e-9)
+        #expect(1.0 - invalidTrio.threeColumnSecondRatio >= 0.15 - 1e-9)
+    }
+
+    @Test("2-column and 3-column min-width bounds prevent overlap and support smooth divider pushing")
+    func columnMinWidthBounds() {
+        let screen = CGRect(x: 0, y: 30, width: 2560, height: 1359)
+
+        // 2-column: Left = Douyin (960pt), Right = Orca (700pt)
+        let duoPreset = TilePreset(
+            name: "Douyin + Orca",
+            layoutMode: .twoColumns,
+            split: SplitConfiguration(horizontalRatio: 0.25),
+            slots: [
+                SlotAssignment(role: .left, app: .douyin),
+                SlotAssignment(role: .right, app: .orca),
+            ]
+        )
+        let duoBounds = GeometryEngine.computeTwoColumnRatioBounds(
+            for: duoPreset,
+            in: screen,
+            minSizes: AppWindowMinSize.builtInDefaults
+        )
+        #expect(!duoBounds.horizontalOverflow)
+        #expect(duoBounds.leftLimiter?.bundleID == AppBinding.douyin.bundleID)
+        #expect(duoBounds.rightLimiter?.bundleID == AppBinding.orca.bundleID)
+
+        let clampedLeft = GeometryEngine.computeSlotRects(
+            for: .twoColumns,
+            split: duoBounds.clamp(SplitConfiguration(horizontalRatio: 0.25)),
+            in: screen
+        )
+        #expect((clampedLeft[.left]?.width ?? 0) >= 960)
+        let clampedRight = GeometryEngine.computeSlotRects(
+            for: .twoColumns,
+            split: duoBounds.clamp(SplitConfiguration(horizontalRatio: 0.75)),
+            in: screen
+        )
+        #expect((clampedRight[.right]?.width ?? 0) >= 700)
+
+        // 3-column: Left = Douyin (960pt), Center = Antigravity (400pt), Right = Orca (700pt)
+        // Total = 2060 <= 2560 -> fits cleanly without overflow
+        let trioPreset = TilePreset(
+            name: "Douyin + Antigravity + Orca",
+            layoutMode: .threeColumns,
+            split: .balanced,
+            slots: [
+                SlotAssignment(role: .left, app: .douyin),
+                SlotAssignment(role: .center, app: .antigravity),
+                SlotAssignment(role: .right, app: .orca),
+            ]
+        )
+        let trioBounds = GeometryEngine.computeThreeColumnRatioBounds(
+            for: trioPreset,
+            in: screen,
+            minSizes: AppWindowMinSize.builtInDefaults
+        )
+        #expect(!trioBounds.overflow)
+        #expect(trioBounds.leftLimiter?.bundleID == AppBinding.douyin.bundleID)
+        #expect(trioBounds.centerLimiter?.bundleID == AppBinding.antigravity.bundleID)
+        #expect(trioBounds.rightLimiter?.bundleID == AppBinding.orca.bundleID)
+
+        // Pushing divider 1 all the way right smoothly shifts divider 2 while honoring all 3 min widths
+        let pushedRight = trioBounds.applyingFirst(0.95, to: .balanced)
+        let pushedRightRects = GeometryEngine.computeSlotRects(for: .threeColumns, split: pushedRight, in: screen)
+        #expect((pushedRightRects[.left]?.width ?? 0) >= 960)
+        #expect((pushedRightRects[.center]?.width ?? 0) >= 400)
+        #expect((pushedRightRects[.right]?.width ?? 0) >= 700)
+
+        // Pushing divider 2 all the way left smoothly shifts divider 1 while honoring all 3 min widths
+        let pushedLeft = trioBounds.applyingSecond(0.10, to: pushedRight)
+        let pushedLeftRects = GeometryEngine.computeSlotRects(for: .threeColumns, split: pushedLeft, in: screen)
+        #expect((pushedLeftRects[.left]?.width ?? 0) >= 960)
+        #expect((pushedLeftRects[.center]?.width ?? 0) >= 400)
+        #expect((pushedLeftRects[.right]?.width ?? 0) >= 700)
+
+        // Narrow 14" screen (1512px) with 2060pt required min widths flags overflow safely
+        let narrowScreen = CGRect(x: 0, y: 33, width: 1512, height: 949)
+        let overflowTrio = GeometryEngine.computeThreeColumnRatioBounds(
+            for: trioPreset,
+            in: narrowScreen,
+            minSizes: AppWindowMinSize.builtInDefaults
+        )
+        #expect(overflowTrio.overflow)
+        #expect(overflowTrio.firstRange.lowerBound <= overflowTrio.firstRange.upperBound)
+        #expect(overflowTrio.secondRange.lowerBound <= overflowTrio.secondRange.upperBound)
     }
 }
 
@@ -491,6 +652,29 @@ struct PresetStoreAndMigrationTests {
         let liveData = try ConfigCodec.encode(liveCfg)
         let (decodedLive, _) = try ConfigCodec.decodeAndMigrate(data: liveData)
         #expect(decodedLive.liveResizeWhileDragging == true)
+
+        // Older v2 SplitConfiguration JSON without threeColumnFirstRatio/threeColumnSecondRatio decodes cleanly to 1/3 and 2/3
+        let legacySplitJSON = """
+        {
+          "horizontalRatio": 0.42,
+          "verticalRatio": 0.58,
+          "gap": 8,
+          "outerPadding": 4
+        }
+        """.data(using: .utf8)!
+        let decodedSplit = try JSONDecoder().decode(SplitConfiguration.self, from: legacySplitJSON)
+        #expect(decodedSplit.horizontalRatio == 0.42)
+        #expect(decodedSplit.verticalRatio == 0.58)
+        #expect(decodedSplit.isEqualThreeColumnRatios)
+        #expect(decodedSplit.gap == 8 && decodedSplit.outerPadding == 4)
+
+        // Custom 3-column ratios round-trip cleanly inside AppConfig
+        var customTrioCfg = AppConfig.defaultConfig
+        customTrioCfg.presets[1].split = SplitConfiguration(threeColumnFirstRatio: 0.24, threeColumnSecondRatio: 0.72)
+        let trioData = try ConfigCodec.encode(customTrioCfg)
+        let (decodedTrioCfg, _) = try ConfigCodec.decodeAndMigrate(data: trioData)
+        #expect(decodedTrioCfg.presets[1].split.threeColumnFirstRatio == 0.24)
+        #expect(decodedTrioCfg.presets[1].split.threeColumnSecondRatio == 0.72)
     }
 
     @Test("Switching preset layout mode preserves existing bound apps")

@@ -150,11 +150,34 @@ final class TilingCoordinator: ObservableObject {
 
     func ratioBounds(for preset: TilePreset, cliOverride: String? = nil) -> GeometryEngine.QuadRatioBounds {
         guard config.enforceMinSizeBounds,
-              preset.layoutMode == .quad2x2,
               let disp = resolvedDisplay(for: preset, cliOverride: cliOverride) else {
             return .unconstrained
         }
-        return GeometryEngine.computeQuadRatioBounds(
+        switch preset.layoutMode {
+        case .quad2x2:
+            return GeometryEngine.computeQuadRatioBounds(
+                for: preset,
+                in: disp.axVisibleRect,
+                minSizes: config.effectiveMinSizes
+            )
+        case .twoColumns:
+            return GeometryEngine.computeTwoColumnRatioBounds(
+                for: preset,
+                in: disp.axVisibleRect,
+                minSizes: config.effectiveMinSizes
+            )
+        case .threeColumns:
+            return .unconstrained
+        }
+    }
+
+    func threeColumnBounds(for preset: TilePreset, cliOverride: String? = nil) -> GeometryEngine.ThreeColumnRatioBounds {
+        guard config.enforceMinSizeBounds,
+              preset.layoutMode == .threeColumns,
+              let disp = resolvedDisplay(for: preset, cliOverride: cliOverride) else {
+            return .unconstrained
+        }
+        return GeometryEngine.computeThreeColumnRatioBounds(
             for: preset,
             in: disp.axVisibleRect,
             minSizes: config.effectiveMinSizes
@@ -162,10 +185,15 @@ final class TilingCoordinator: ObservableObject {
     }
 
     func effectiveSplit(for preset: TilePreset, cliOverride: String? = nil) -> SplitConfiguration {
-        guard config.enforceMinSizeBounds, preset.layoutMode == .quad2x2 else {
+        guard config.enforceMinSizeBounds else {
             return preset.split.clamped()
         }
-        return ratioBounds(for: preset, cliOverride: cliOverride).clamp(preset.split)
+        switch preset.layoutMode {
+        case .quad2x2, .twoColumns:
+            return ratioBounds(for: preset, cliOverride: cliOverride).clamp(preset.split)
+        case .threeColumns:
+            return threeColumnBounds(for: preset, cliOverride: cliOverride).clamp(preset.split)
+        }
     }
 
     func clearLearnedMinSizes() {
@@ -611,10 +639,7 @@ final class TilingCoordinator: ObservableObject {
         let previousSplit = config.presets[idx].split
         var candidate = config.presets[idx]
         candidate.split = split.clamped()
-        if config.enforceMinSizeBounds && candidate.layoutMode == .quad2x2 {
-            let bounds = ratioBounds(for: candidate)
-            candidate.split = bounds.clamp(candidate.split)
-        }
+        candidate.split = effectiveSplit(for: candidate)
         if previousSplit != candidate.split {
             config.presets[idx].split = candidate.split
             persistConfig(immediate: false)
@@ -642,10 +667,7 @@ final class TilingCoordinator: ObservableObject {
         guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
         var candidate = config.presets[idx]
         candidate.split = split.clamped()
-        if config.enforceMinSizeBounds && candidate.layoutMode == .quad2x2 {
-            let bounds = ratioBounds(for: candidate)
-            candidate.split = bounds.clamp(candidate.split)
-        }
+        candidate.split = effectiveSplit(for: candidate)
         guard config.presets[idx].split != candidate.split else { return }
         config.presets[idx].split = candidate.split
         persistConfig(immediate: false)
@@ -657,11 +679,17 @@ final class TilingCoordinator: ObservableObject {
     func resetSplit(for presetID: UUID, liveApply: Bool = false) {
         guard let idx = config.presets.firstIndex(where: { $0.id == presetID }) else { return }
         var candidate = config.presets[idx]
-        candidate.split.horizontalRatio = 0.5
-        candidate.split.verticalRatio = 0.5
-        if config.enforceMinSizeBounds && candidate.layoutMode == .quad2x2 {
-            candidate.split = ratioBounds(for: candidate).clamp(candidate.split)
+        switch candidate.layoutMode {
+        case .quad2x2:
+            candidate.split.horizontalRatio = 0.5
+            candidate.split.verticalRatio = 0.5
+        case .twoColumns:
+            candidate.split.horizontalRatio = 0.5
+        case .threeColumns:
+            candidate.split.threeColumnFirstRatio = SplitConfiguration.defaultThreeColumnFirstRatio
+            candidate.split.threeColumnSecondRatio = SplitConfiguration.defaultThreeColumnSecondRatio
         }
+        candidate.split = effectiveSplit(for: candidate)
         if config.presets[idx].split != candidate.split {
             config.presets[idx].split = candidate.split
             persistConfig(immediate: false)
@@ -1296,19 +1324,46 @@ final class TilingCoordinator: ObservableObject {
         }
 
         let effectiveSplit: SplitConfiguration
-        if enforceMinSizeBounds && preset.layoutMode == .quad2x2 {
-            let bounds = GeometryEngine.computeQuadRatioBounds(
-                for: preset,
-                in: display.axVisibleRect,
-                minSizes: minSizes
-            )
-            effectiveSplit = bounds.clamp(preset.split)
-            if verbose && effectiveSplit != preset.split.clamped() {
-                let hOld = Int(round(preset.split.horizontalRatio * 100))
-                let vOld = Int(round(preset.split.verticalRatio * 100))
-                let hNew = Int(round(effectiveSplit.horizontalRatio * 100))
-                let vNew = Int(round(effectiveSplit.verticalRatio * 100))
-                print("Min-size guard clamped split: \(hOld)%:\(100 - hOld)% / \(vOld)%:\(100 - vOld)% -> \(hNew)%:\(100 - hNew)% / \(vNew)%:\(100 - vNew)%")
+        if enforceMinSizeBounds {
+            switch preset.layoutMode {
+            case .quad2x2:
+                let bounds = GeometryEngine.computeQuadRatioBounds(
+                    for: preset,
+                    in: display.axVisibleRect,
+                    minSizes: minSizes
+                )
+                effectiveSplit = bounds.clamp(preset.split)
+                if verbose && effectiveSplit != preset.split.clamped() {
+                    let hOld = Int(round(preset.split.horizontalRatio * 100))
+                    let vOld = Int(round(preset.split.verticalRatio * 100))
+                    let hNew = Int(round(effectiveSplit.horizontalRatio * 100))
+                    let vNew = Int(round(effectiveSplit.verticalRatio * 100))
+                    print("Min-size guard clamped split: \(hOld)%:\(100 - hOld)% / \(vOld)%:\(100 - vOld)% -> \(hNew)%:\(100 - hNew)% / \(vNew)%:\(100 - vNew)%")
+                }
+            case .twoColumns:
+                let bounds = GeometryEngine.computeTwoColumnRatioBounds(
+                    for: preset,
+                    in: display.axVisibleRect,
+                    minSizes: minSizes
+                )
+                effectiveSplit = bounds.clamp(preset.split)
+                if verbose && effectiveSplit != preset.split.clamped() {
+                    let hOld = Int(round(preset.split.horizontalRatio * 100))
+                    let hNew = Int(round(effectiveSplit.horizontalRatio * 100))
+                    print("Min-size guard clamped 2-col split: \(hOld)%:\(100 - hOld)% -> \(hNew)%:\(100 - hNew)%")
+                }
+            case .threeColumns:
+                let bounds = GeometryEngine.computeThreeColumnRatioBounds(
+                    for: preset,
+                    in: display.axVisibleRect,
+                    minSizes: minSizes
+                )
+                effectiveSplit = bounds.clamp(preset.split)
+                if verbose && effectiveSplit != preset.split.clamped() {
+                    let oldP = preset.split.clamped().threeColumnPercentages()
+                    let newP = effectiveSplit.threeColumnPercentages()
+                    print("Min-size guard clamped 3-col split: \(oldP.left)%:\(oldP.center)%:\(oldP.right)% -> \(newP.left)%:\(newP.center)%:\(newP.right)%")
+                }
             }
         } else {
             effectiveSplit = preset.split.clamped()

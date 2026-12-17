@@ -49,16 +49,30 @@ private final class SettingsSliderEditTracker: ObservableObject {
 }
 
 private struct SettingsSplitReadoutView: View {
+    let layoutMode: LayoutMode
     let committedSplit: SplitConfiguration
     @ObservedObject var draftStore: SplitDraftStore
 
     var body: some View {
         let activeSplit = draftStore.draftSplit ?? committedSplit
-        let hPct = Int(round(activeSplit.horizontalRatio * 100))
-        let vPct = Int(round(activeSplit.verticalRatio * 100))
-        Text("左右 \(hPct)%:\(100 - hPct)% · 上下 \(vPct)%:\(100 - vPct)%")
-            .font(.system(size: 11.5).monospacedDigit())
-            .foregroundStyle(.secondary)
+        switch layoutMode {
+        case .quad2x2:
+            let hPct = Int(round(activeSplit.horizontalRatio * 100))
+            let vPct = Int(round(activeSplit.verticalRatio * 100))
+            Text("左右 \(hPct)%:\(100 - hPct)% · 上下 \(vPct)%:\(100 - vPct)%")
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+        case .twoColumns:
+            let hPct = Int(round(activeSplit.horizontalRatio * 100))
+            Text("左右 \(hPct)%:\(100 - hPct)%")
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+        case .threeColumns:
+            let pcts = activeSplit.threeColumnPercentages()
+            Text("三列 \(pcts.left)%:\(pcts.center)%:\(pcts.right)%")
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -68,6 +82,7 @@ private struct SettingsFineTuneSlidersView: View {
     let layoutMode: LayoutMode
     let committedSplit: SplitConfiguration
     let bounds: GeometryEngine.QuadRatioBounds
+    let threeColumnBounds: GeometryEngine.ThreeColumnRatioBounds
     @ObservedObject var draftStore: SplitDraftStore
     var onLivePreviewSplit: (UUID, Bool, SplitConfiguration) -> Void
     var onCommitSplit: (UUID, Bool, SplitConfiguration) -> Void
@@ -101,9 +116,14 @@ private struct SettingsFineTuneSlidersView: View {
         let current = activeSplit
         let hRange = bounds.minHorizontalRatio...max(bounds.maxHorizontalRatio, bounds.minHorizontalRatio + 0.001)
         let vRange = bounds.minVerticalRatio...max(bounds.maxVerticalRatio, bounds.minVerticalRatio + 0.001)
+        let fRange = threeColumnBounds.firstRange
+        let sRange = threeColumnBounds.secondRange
+        let safeFRange = fRange.lowerBound...max(fRange.upperBound, fRange.lowerBound + 0.001)
+        let safeSRange = sRange.lowerBound...max(sRange.upperBound, sRange.lowerBound + 0.001)
+        let threePcts = current.threeColumnPercentages()
 
         VStack(alignment: .leading, spacing: 10) {
-            if layoutMode == .quad2x2 {
+            if layoutMode == .quad2x2 || layoutMode == .twoColumns {
                 HStack(spacing: 10) {
                     Text("左右比例")
                         .frame(width: 68, alignment: .leading)
@@ -115,7 +135,8 @@ private struct SettingsFineTuneSlidersView: View {
                                 s.horizontalRatio = GeometryEngine.snapSplitRatio(
                                     val,
                                     minBound: bounds.minHorizontalRatio,
-                                    maxBound: bounds.maxHorizontalRatio
+                                    maxBound: bounds.maxHorizontalRatio,
+                                    detentTarget: 0.5
                                 )
                                 handleSliderChange(s)
                             }
@@ -130,7 +151,9 @@ private struct SettingsFineTuneSlidersView: View {
                         .fixedSize(horizontal: true, vertical: false)
                         .frame(width: 78, alignment: .trailing)
                 }
+            }
 
+            if layoutMode == .quad2x2 {
                 HStack(spacing: 10) {
                     Text("上下比例")
                         .frame(width: 68, alignment: .leading)
@@ -142,7 +165,8 @@ private struct SettingsFineTuneSlidersView: View {
                                 s.verticalRatio = GeometryEngine.snapSplitRatio(
                                     val,
                                     minBound: bounds.minVerticalRatio,
-                                    maxBound: bounds.maxVerticalRatio
+                                    maxBound: bounds.maxVerticalRatio,
+                                    detentTarget: 0.5
                                 )
                                 handleSliderChange(s)
                             }
@@ -153,6 +177,60 @@ private struct SettingsFineTuneSlidersView: View {
                     .disabled(!bounds.canAdjustVertical)
                     let vPct = Int(round(current.verticalRatio * 100))
                     Text("\(vPct)% / \(100 - vPct)%")
+                        .font(.system(size: 12).monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(width: 78, alignment: .trailing)
+                }
+            }
+
+            if layoutMode == .threeColumns {
+                HStack(spacing: 10) {
+                    Text("左 / 中分界")
+                        .frame(width: 68, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.threeColumnFirstRatio },
+                            set: { val in
+                                let snapped = GeometryEngine.snapSplitRatio(
+                                    val,
+                                    minBound: fRange.lowerBound,
+                                    maxBound: fRange.upperBound,
+                                    detentTarget: SplitConfiguration.defaultThreeColumnFirstRatio
+                                )
+                                handleSliderChange(threeColumnBounds.applyingFirst(snapped, to: current))
+                            }
+                        ),
+                        in: safeFRange,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .disabled(!threeColumnBounds.canAdjust)
+                    Text("左 \(threePcts.left)%")
+                        .font(.system(size: 12).monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(width: 78, alignment: .trailing)
+                }
+
+                HStack(spacing: 10) {
+                    Text("中 / 右分界")
+                        .frame(width: 68, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.threeColumnSecondRatio },
+                            set: { val in
+                                let snapped = GeometryEngine.snapSplitRatio(
+                                    val,
+                                    minBound: sRange.lowerBound,
+                                    maxBound: sRange.upperBound,
+                                    detentTarget: SplitConfiguration.defaultThreeColumnSecondRatio
+                                )
+                                handleSliderChange(threeColumnBounds.applyingSecond(snapped, to: current))
+                            }
+                        ),
+                        in: safeSRange,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .disabled(!threeColumnBounds.canAdjust)
+                    Text("右 \(threePcts.right)%")
                         .font(.system(size: 12).monospacedDigit())
                         .fixedSize(horizontal: true, vertical: false)
                         .frame(width: 78, alignment: .trailing)
@@ -480,9 +558,35 @@ struct SettingsWindowView: View {
         let previewRect = resolvedDisp?.axVisibleRect ?? CGRect(x: 0, y: 0, width: 2560, height: 1440)
         let isActive = preset.id == coordinator.config.activePresetID
         let bounds = coordinator.ratioBounds(for: preset)
-        let activeSplit = (coordinator.config.enforceMinSizeBounds && preset.layoutMode == .quad2x2)
-            ? bounds.clamp(preset.split)
-            : preset.split.clamped()
+        let threeBounds = coordinator.threeColumnBounds(for: preset)
+        let activeSplit: SplitConfiguration = {
+            guard coordinator.config.enforceMinSizeBounds else {
+                return preset.split.clamped()
+            }
+            switch preset.layoutMode {
+            case .quad2x2, .twoColumns:
+                return bounds.clamp(preset.split)
+            case .threeColumns:
+                return threeBounds.clamp(preset.split)
+            }
+        }()
+        let canvasHintText: String = {
+            switch preset.layoutMode {
+            case .quad2x2:
+                return "拖拽十字分割线可平滑调节比例（自动贴合应用最小尺寸防重叠），松手即精准排布，双击中心点重置 50%×50%，点击任意格位可更换绑定应用。"
+            case .twoColumns:
+                return "拖拽中间分割线可平滑调节左右列宽（自动贴合应用最小宽度防重叠），松手即精准排布，双击分割线重置 50%:50%，点击任意格位可更换绑定应用。"
+            case .threeColumns:
+                return "拖拽两条竖向分割线可平滑调节三列宽度（自动贴合应用最小宽度防重叠），松手即精准排布，双击分割线重置为三列等宽，点击任意格位可更换绑定应用。"
+            }
+        }()
+        let resetButtonTitle: String = {
+            switch preset.layoutMode {
+            case .quad2x2: return "一键重置为 50% × 50%"
+            case .twoColumns: return "一键重置为 50% : 50%"
+            case .threeColumns: return "一键重置为三列等宽"
+            }
+        }()
 
         VStack(alignment: .leading, spacing: 16) {
             // Top bar: Name, Layout Mode, Activate & Tile buttons
@@ -547,12 +651,14 @@ struct SettingsWindowView: View {
                     Text("交互布局画布")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
-                    if preset.layoutMode == .quad2x2 {
-                        SettingsSplitReadoutView(committedSplit: activeSplit, draftStore: ui.draftStore)
-                    }
+                    SettingsSplitReadoutView(
+                        layoutMode: preset.layoutMode,
+                        committedSplit: activeSplit,
+                        draftStore: ui.draftStore
+                    )
                 }
 
-                Text("拖拽十字分割线可平滑调节比例（自动贴合应用最小尺寸防重叠），松手即精准排布，双击中心点重置 50%×50%，点击任意格位可更换绑定应用。")
+                Text(canvasHintText)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
 
@@ -563,6 +669,7 @@ struct SettingsWindowView: View {
                     isCompact: false,
                     canvasHeight: 260,
                     ratioBounds: bounds,
+                    threeColumnBounds: threeBounds,
                     appliesLiveToWindows: isActive,
                     draftStore: ui.draftStore,
                     onLivePreviewSplit: isActive ? { updatedSplit in
@@ -590,6 +697,7 @@ struct SettingsWindowView: View {
                         layoutMode: preset.layoutMode,
                         committedSplit: activeSplit,
                         bounds: bounds,
+                        threeColumnBounds: threeBounds,
                         draftStore: ui.draftStore,
                         onLivePreviewSplit: { presetID, active, updatedSplit in
                             if active {
@@ -601,45 +709,42 @@ struct SettingsWindowView: View {
                         }
                     )
 
-                    if preset.layoutMode == .quad2x2 {
-                        Divider()
+                    Divider()
 
-                        HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("按应用最小尺寸自动限位（防窗口重叠）")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                Text(minSizeBoundsSummary(bounds))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 8)
-                            Toggle(
-                                "",
-                                isOn: Binding(
-                                    get: { coordinator.config.enforceMinSizeBounds },
-                                    set: { val in
-                                        guard coordinator.config.enforceMinSizeBounds != val else { return }
-                                        coordinator.config.enforceMinSizeBounds = val
-                                        coordinator.persistConfig(immediate: true)
-                                    }
-                                )
-                            )
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .accessibilityLabel("按应用最小尺寸自动限位")
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("按应用最小尺寸自动限位（防窗口重叠）")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text(minSizeBoundsSummary(mode: preset.layoutMode, bounds: bounds, threeColumnBounds: threeBounds))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
                         }
+                        Spacer(minLength: 8)
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { coordinator.config.enforceMinSizeBounds },
+                                set: { val in
+                                    guard coordinator.config.enforceMinSizeBounds != val else { return }
+                                    coordinator.config.enforceMinSizeBounds = val
+                                    coordinator.persistConfig(immediate: true)
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .accessibilityLabel("按应用最小尺寸自动限位")
                     }
 
                     HStack {
-                        if preset.layoutMode == .quad2x2 {
-                            Button("一键重置为 50% × 50%") {
-                                ui.draftStore.clear()
-                                coordinator.resetSplit(for: preset.id, liveApply: isActive)
-                            }
-                            .controlSize(.small)
-                            .disabled(abs(activeSplit.horizontalRatio - 0.5) < 0.002 && abs(activeSplit.verticalRatio - 0.5) < 0.002)
+                        Button(resetButtonTitle) {
+                            ui.draftStore.clear()
+                            coordinator.resetSplit(for: preset.id, liveApply: isActive)
                         }
+                        .controlSize(.small)
+                        .disabled(activeSplit.isDefaultRatio(for: preset.layoutMode))
+
                         if !coordinator.config.learnedMinSizes.isEmpty {
                             Button("清除已学习最小尺寸 (\(coordinator.config.learnedMinSizes.count))") {
                                 coordinator.clearLearnedMinSizes()
@@ -824,24 +929,58 @@ struct SettingsWindowView: View {
         }
     }
 
-    private func minSizeBoundsSummary(_ bounds: GeometryEngine.QuadRatioBounds) -> String {
+    private func minSizeBoundsSummary(
+        mode: LayoutMode,
+        bounds: GeometryEngine.QuadRatioBounds,
+        threeColumnBounds: GeometryEngine.ThreeColumnRatioBounds
+    ) -> String {
         if !coordinator.config.enforceMinSizeBounds {
+            if mode == .threeColumns {
+                return "已关闭限位：每列可自由拖拽至最小 15%，若超出应用最小宽度可能出现窗口重叠。"
+            }
             return "已关闭限位：可自由拖拽至 25%~75%，若超出应用最小长宽可能出现窗口重叠。"
         }
-        if bounds.horizontalOverflow || bounds.verticalOverflow {
-            return "当前屏幕可用区小于应用最小尺寸总和，部分窗口可能重叠。"
+        switch mode {
+        case .quad2x2:
+            if bounds.horizontalOverflow || bounds.verticalOverflow {
+                return "当前屏幕可用区小于应用最小尺寸总和，部分窗口可能重叠。"
+            }
+            let minH = Int(round(bounds.minHorizontalRatio * 100))
+            let maxH = Int(round(bounds.maxHorizontalRatio * 100))
+            let minV = Int(round(bounds.minVerticalRatio * 100))
+            let maxV = Int(round(bounds.maxVerticalRatio * 100))
+            var details: [String] = []
+            if let l = bounds.leftLimiter { details.append("\(l.appLabel)宽≥\(Int(round(l.requiredPoints)))") }
+            if let r = bounds.rightLimiter { details.append("\(r.appLabel)宽≥\(Int(round(r.requiredPoints)))") }
+            if let t = bounds.topLimiter { details.append("\(t.appLabel)高≥\(Int(round(t.requiredPoints)))") }
+            if let b = bounds.bottomLimiter { details.append("\(b.appLabel)高≥\(Int(round(b.requiredPoints)))") }
+            let suffix = details.isEmpty ? "" : "（" + details.joined(separator: "，") + "）"
+            return "当前屏幕安全范围：左右 \(minH)%–\(maxH)% · 上下 \(minV)%–\(maxV)%\(suffix)"
+        case .twoColumns:
+            if bounds.horizontalOverflow {
+                return "当前屏幕可用宽度小于两列应用最小宽度总和，部分窗口可能重叠。"
+            }
+            let minH = Int(round(bounds.minHorizontalRatio * 100))
+            let maxH = Int(round(bounds.maxHorizontalRatio * 100))
+            var details: [String] = []
+            if let l = bounds.leftLimiter { details.append("\(l.appLabel)宽≥\(Int(round(l.requiredPoints)))") }
+            if let r = bounds.rightLimiter { details.append("\(r.appLabel)宽≥\(Int(round(r.requiredPoints)))") }
+            let suffix = details.isEmpty ? "" : "（" + details.joined(separator: "，") + "）"
+            return "当前屏幕安全范围：左右 \(minH)%–\(maxH)%\(suffix)"
+        case .threeColumns:
+            if threeColumnBounds.overflow {
+                return "当前屏幕可用宽度小于三列应用最小宽度总和，部分窗口可能重叠。"
+            }
+            let minL = Int(round(threeColumnBounds.minLeftWidthRatio * 100))
+            let minC = Int(round(threeColumnBounds.minCenterWidthRatio * 100))
+            let minR = Int(round(threeColumnBounds.minRightWidthRatio * 100))
+            var details: [String] = []
+            if let l = threeColumnBounds.leftLimiter { details.append("\(l.appLabel)宽≥\(Int(round(l.requiredPoints)))") }
+            if let c = threeColumnBounds.centerLimiter { details.append("\(c.appLabel)宽≥\(Int(round(c.requiredPoints)))") }
+            if let r = threeColumnBounds.rightLimiter { details.append("\(r.appLabel)宽≥\(Int(round(r.requiredPoints)))") }
+            let suffix = details.isEmpty ? "" : "（" + details.joined(separator: "，") + "）"
+            return "当前屏幕安全下限：左 ≥\(minL)% · 中 ≥\(minC)% · 右 ≥\(minR)%\(suffix)"
         }
-        let minH = Int(round(bounds.minHorizontalRatio * 100))
-        let maxH = Int(round(bounds.maxHorizontalRatio * 100))
-        let minV = Int(round(bounds.minVerticalRatio * 100))
-        let maxV = Int(round(bounds.maxVerticalRatio * 100))
-        var details: [String] = []
-        if let l = bounds.leftLimiter { details.append("\(l.appLabel)宽≥\(Int(round(l.requiredPoints)))") }
-        if let r = bounds.rightLimiter { details.append("\(r.appLabel)宽≥\(Int(round(r.requiredPoints)))") }
-        if let t = bounds.topLimiter { details.append("\(t.appLabel)高≥\(Int(round(t.requiredPoints)))") }
-        if let b = bounds.bottomLimiter { details.append("\(b.appLabel)高≥\(Int(round(b.requiredPoints)))") }
-        let suffix = details.isEmpty ? "" : "（" + details.joined(separator: "，") + "）"
-        return "当前屏幕安全范围：左右 \(minH)%–\(maxH)% · 上下 \(minV)%–\(maxV)%\(suffix)"
     }
 
     private func displayPickerTag(for pref: DisplayPreference) -> String {

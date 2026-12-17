@@ -128,6 +128,9 @@ public struct SlotAssignment: Codable, Equatable, Hashable, Sendable, Identifiab
 public struct SplitConfiguration: Codable, Equatable, Hashable, Sendable {
     public static let minRatio: Double = 0.25
     public static let maxRatio: Double = 0.75
+    public static let minThreeColumnWidthRatio: Double = 0.15
+    public static let defaultThreeColumnFirstRatio: Double = 1.0 / 3.0
+    public static let defaultThreeColumnSecondRatio: Double = 2.0 / 3.0
     public static let minGap: Double = 0.0
     public static let maxGap: Double = 48.0
     public static let minOuterPadding: Double = 0.0
@@ -135,24 +138,82 @@ public struct SplitConfiguration: Codable, Equatable, Hashable, Sendable {
 
     public var horizontalRatio: Double
     public var verticalRatio: Double
+    /// Cumulative divider position between Left and Center columns in 3-column mode (`[0.15, 0.70]`).
+    public var threeColumnFirstRatio: Double
+    /// Cumulative divider position between Center and Right columns in 3-column mode (`[0.30, 0.85]`).
+    public var threeColumnSecondRatio: Double
     public var gap: Double
     public var outerPadding: Double
 
     public init(
         horizontalRatio: Double = 0.5,
         verticalRatio: Double = 0.5,
+        threeColumnFirstRatio: Double = SplitConfiguration.defaultThreeColumnFirstRatio,
+        threeColumnSecondRatio: Double = SplitConfiguration.defaultThreeColumnSecondRatio,
         gap: Double = 0.0,
         outerPadding: Double = 0.0
     ) {
         self.horizontalRatio = Self.clampRatio(horizontalRatio)
         self.verticalRatio = Self.clampRatio(verticalRatio)
+        let clampedThree = Self.clampThreeColumnRatios(
+            first: threeColumnFirstRatio,
+            second: threeColumnSecondRatio
+        )
+        self.threeColumnFirstRatio = clampedThree.first
+        self.threeColumnSecondRatio = clampedThree.second
         self.gap = Self.clampGap(gap)
         self.outerPadding = Self.clampOuterPadding(outerPadding)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case horizontalRatio
+        case verticalRatio
+        case threeColumnFirstRatio
+        case threeColumnSecondRatio
+        case gap
+        case outerPadding
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let h = try c.decodeIfPresent(Double.self, forKey: .horizontalRatio) ?? 0.5
+        let v = try c.decodeIfPresent(Double.self, forKey: .verticalRatio) ?? 0.5
+        let first = try c.decodeIfPresent(Double.self, forKey: .threeColumnFirstRatio)
+            ?? Self.defaultThreeColumnFirstRatio
+        let second = try c.decodeIfPresent(Double.self, forKey: .threeColumnSecondRatio)
+            ?? Self.defaultThreeColumnSecondRatio
+        let g = try c.decodeIfPresent(Double.self, forKey: .gap) ?? 0.0
+        let p = try c.decodeIfPresent(Double.self, forKey: .outerPadding) ?? 0.0
+        self.init(
+            horizontalRatio: h,
+            verticalRatio: v,
+            threeColumnFirstRatio: first,
+            threeColumnSecondRatio: second,
+            gap: g,
+            outerPadding: p
+        )
     }
 
     public static func clampRatio(_ value: Double) -> Double {
         guard value.isFinite else { return 0.5 }
         return min(max(value, minRatio), maxRatio)
+    }
+
+    public static func clampThreeColumnRatios(first: Double, second: Double) -> (first: Double, second: Double) {
+        let minCol = minThreeColumnWidthRatio
+        var f = first.isFinite ? first : defaultThreeColumnFirstRatio
+        var s = second.isFinite ? second : defaultThreeColumnSecondRatio
+        f = min(max(f, minCol), 1.0 - 2.0 * minCol)
+        s = min(max(s, 2.0 * minCol), 1.0 - minCol)
+        if s - f < minCol {
+            if f + minCol <= 1.0 - minCol {
+                s = f + minCol
+            } else {
+                s = 1.0 - minCol
+                f = s - minCol
+            }
+        }
+        return (f, s)
     }
 
     public static func clampGap(_ value: Double) -> Double {
@@ -165,10 +226,37 @@ public struct SplitConfiguration: Codable, Equatable, Hashable, Sendable {
         return min(max(value, minOuterPadding), maxOuterPadding)
     }
 
+    public var isEqualThreeColumnRatios: Bool {
+        abs(threeColumnFirstRatio - Self.defaultThreeColumnFirstRatio) < 0.0005
+            && abs(threeColumnSecondRatio - Self.defaultThreeColumnSecondRatio) < 0.0005
+    }
+
+    public func isDefaultRatio(for mode: LayoutMode) -> Bool {
+        switch mode {
+        case .quad2x2:
+            return abs(horizontalRatio - 0.5) < 0.002 && abs(verticalRatio - 0.5) < 0.002
+        case .twoColumns:
+            return abs(horizontalRatio - 0.5) < 0.002
+        case .threeColumns:
+            return abs(threeColumnFirstRatio - Self.defaultThreeColumnFirstRatio) < 0.003
+                && abs(threeColumnSecondRatio - Self.defaultThreeColumnSecondRatio) < 0.003
+        }
+    }
+
+    public func threeColumnPercentages() -> (left: Int, center: Int, right: Int) {
+        let leftPct = Int(round(threeColumnFirstRatio * 100))
+        let secondEdgePct = Int(round(threeColumnSecondRatio * 100))
+        let centerPct = max(0, secondEdgePct - leftPct)
+        let rightPct = max(0, 100 - secondEdgePct)
+        return (leftPct, centerPct, rightPct)
+    }
+
     public func clamped() -> SplitConfiguration {
         SplitConfiguration(
             horizontalRatio: horizontalRatio,
             verticalRatio: verticalRatio,
+            threeColumnFirstRatio: threeColumnFirstRatio,
+            threeColumnSecondRatio: threeColumnSecondRatio,
             gap: gap,
             outerPadding: outerPadding
         )
@@ -177,6 +265,8 @@ public struct SplitConfiguration: Codable, Equatable, Hashable, Sendable {
     public static let balanced = SplitConfiguration(
         horizontalRatio: 0.5,
         verticalRatio: 0.5,
+        threeColumnFirstRatio: defaultThreeColumnFirstRatio,
+        threeColumnSecondRatio: defaultThreeColumnSecondRatio,
         gap: 0.0,
         outerPadding: 0.0
     )

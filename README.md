@@ -1,4 +1,4 @@
-# AI Trio Tile / AI Quad Tile (v2.1)
+# AI Trio Tile / AI Quad Tile (v2.2)
 
 English | [简体中文](./README_ZH.md)
 
@@ -17,9 +17,9 @@ A **zero-dependency, native macOS Menu Bar window tiler** upgraded from the orig
 
 ## Features
 
-- **Interactive 2×2 Cross-Split Canvas**:
-  - Live visual preview inside both the menu bar popover and Settings window showing each quadrant's real app icon, running status, and target pixel size.
-  - Drag the vertical divider, horizontal divider, or 2D center crosshair handle to tune horizontal/vertical ratios (`25%–75%`) with a 50% magnetic detent, double-click/one-click 50%×50% reset, and configurable window gap & outer screen padding.
+- **Interactive Split Canvas (2×2 Quad, 3-Column & 2-Column)**:
+  - Live visual preview inside both the menu bar popover and Settings window showing each slot's real app icon, running status, and target pixel size.
+  - Drag dividers or center handles in **2×2 Quad** (`25%–75%`), **2-Column** (`25%–75%`), and **3-Column** (each column `≥ 15%`, with smooth divider pushing) with gentle magnetic detents (`50%`, `1/3`, `2/3`), per-app min-size anti-overlap guards, double-click/one-click equal reset, and configurable window gap & outer screen padding.
 - **Multi-Scene Preset Management**:
   - Ships with **四分屏默认** (`Douyin` / `Codex` / `Antigravity` / `Orca`) selected by default, while retaining classic **AI 三等分（经典）** (`Codex` / `Gemini` / `Antigravity`) and **AI 两等分（经典）** (`Codex` / `Antigravity`, hiding `Gemini`).
   - Create, duplicate, rename, switch, and delete presets; bind any installed/running macOS app per slot (strictly matched by **Bundle ID** with path fallback); pin each preset to a target monitor (remembered by UUID & name, gracefully falling back to the primary display when unplugged).

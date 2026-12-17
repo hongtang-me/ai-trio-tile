@@ -291,7 +291,7 @@ enum UIPreviewRenderer {
             }
         }
 
-        // Also render 3-column preset view in popover to verify switching layout mode
+        // Render 3-column & 2-column draggable split views (equal + custom dragged ratios + fine-tune)
         coordinator.selectPreset(TilePreset.classicTrioID)
         coordinator.injectPreviewState(axTrusted: true, lastReport: nil)
         let trioURL = dirURL.appendingPathComponent("popover-trio-dark.png")
@@ -314,6 +314,81 @@ enum UIPreviewRenderer {
             fputs("Failed to render popover-trio-dark.png: \(error)\n", stderr)
             allOK = false
         }
+
+        coordinator.updateSplit(
+            SplitConfiguration(threeColumnFirstRatio: 0.25, threeColumnSecondRatio: 0.70),
+            for: TilePreset.classicTrioID
+        )
+        let trioFineTuneURL = dirURL.appendingPathComponent("popover-trio-finetune-dark.png")
+        do {
+            let measured = try renderView(
+                AnyView(
+                    MenuBarPopoverView(
+                        coordinator: coordinator,
+                        initialShowFineTune: true,
+                        onOpenSettings: { _ in },
+                        onQuit: {}
+                    )
+                ),
+                fixedSize: nil,
+                appearanceName: .darkAqua,
+                popoverCard: true,
+                to: trioFineTuneURL
+            )
+            print("Rendered \(trioFineTuneURL.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
+        } catch {
+            fputs("Failed to render popover-trio-finetune-dark.png: \(error)\n", stderr)
+            allOK = false
+        }
+        coordinator.resetSplit(for: TilePreset.classicTrioID)
+
+        coordinator.selectPreset(TilePreset.classicDuoID)
+        coordinator.updateSplit(
+            SplitConfiguration(horizontalRatio: 0.38),
+            for: TilePreset.classicDuoID
+        )
+        let duoFineTuneURL = dirURL.appendingPathComponent("popover-duo-finetune-dark.png")
+        do {
+            let measured = try renderView(
+                AnyView(
+                    MenuBarPopoverView(
+                        coordinator: coordinator,
+                        initialShowFineTune: true,
+                        onOpenSettings: { _ in },
+                        onQuit: {}
+                    )
+                ),
+                fixedSize: nil,
+                appearanceName: .darkAqua,
+                popoverCard: true,
+                to: duoFineTuneURL
+            )
+            print("Rendered \(duoFineTuneURL.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
+        } catch {
+            fputs("Failed to render popover-duo-finetune-dark.png: \(error)\n", stderr)
+            allOK = false
+        }
+        let settingsDuoURL = dirURL.appendingPathComponent("settings-duo-dark.png")
+        do {
+            let measured = try renderView(
+                AnyView(
+                    SettingsWindowView(
+                        coordinator: coordinator,
+                        initialSlotToEdit: .constant(nil),
+                        initialTab: .presets
+                    )
+                ),
+                fixedSize: NSSize(width: 860, height: 680),
+                appearanceName: .darkAqua,
+                popoverCard: false,
+                to: settingsDuoURL
+            )
+            print("Rendered \(settingsDuoURL.path) [\(Int(round(measured.width)))×\(Int(round(measured.height))) pt @2x]")
+        } catch {
+            fputs("Failed to render settings-duo-dark.png: \(error)\n", stderr)
+            allOK = false
+        }
+        coordinator.resetSplit(for: TilePreset.classicDuoID)
 
         // MARK: - v2.1 Habit Learning & Smart Recommendation Previews
 

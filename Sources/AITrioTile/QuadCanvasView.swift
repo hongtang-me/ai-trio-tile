@@ -26,6 +26,7 @@ private enum CanvasDragAxis: Equatable {
     case vertical
     case horizontal
     case crosshair
+    case columnDivider(Int)
 }
 
 @MainActor
@@ -37,6 +38,10 @@ private final class QuadCanvasDragState: ObservableObject {
     var isDraggingHorizontal: Bool { activeAxis == .horizontal }
     var isDraggingCrosshair: Bool { activeAxis == .crosshair }
 
+    func isDraggingColumnDivider(_ index: Int) -> Bool {
+        activeAxis == .columnDivider(index)
+    }
+
     func beginDrag(_ axis: CanvasDragAxis) {
         guard activeAxis != axis else { return }
         if cursorPushed {
@@ -46,7 +51,7 @@ private final class QuadCanvasDragState: ObservableObject {
         activeAxis = axis
         let cursor: NSCursor
         switch axis {
-        case .vertical: cursor = .resizeLeftRight
+        case .vertical, .columnDivider: cursor = .resizeLeftRight
         case .horizontal: cursor = .resizeUpDown
         case .crosshair: cursor = .closedHand
         }
@@ -106,12 +111,14 @@ private struct QuadSlotCardView: View {
         let isHovered = hoverState.isHovered && onTap != nil
         let showBadge = cardSize.width >= 76 && cardSize.height >= 54
         let showDimensions = cardSize.width >= 96 && cardSize.height >= 74 && pixelRect.width > 0
+        let showStatusDot = cardSize.width >= 64
         let iconSize: CGFloat = {
-            if cardSize.height < 64 { return 18 }
+            if cardSize.width < 68 || cardSize.height < 64 { return 18 }
             if cardSize.width < 104 || cardSize.height < 82 { return 22 }
             return isCompact ? 28 : 34
         }()
         let nameFontSize: CGFloat = {
+            if cardSize.width < 72 { return 10 }
             if cardSize.width < 96 { return 10.5 }
             if cardSize.width < 116 || cardSize.height < 78 { return 11.5 }
             return isCompact ? 12 : 13
@@ -142,16 +149,18 @@ private struct QuadSlotCardView: View {
                             .frame(width: iconSize, height: iconSize)
 
                         HStack(spacing: 4) {
-                            Circle()
-                                .fill(isRunning ? Color.green : Color.secondary.opacity(0.35))
-                                .frame(width: 6.5, height: 6.5)
+                            if showStatusDot {
+                                Circle()
+                                    .fill(isRunning ? Color.green : Color.secondary.opacity(0.35))
+                                    .frame(width: 6.5, height: 6.5)
+                            }
                             Text(app.label)
                                 .font(.system(size: nameFontSize, weight: .semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, showStatusDot ? 6 : 3)
                     } else {
                         Image(systemName: "plus.app")
                             .font(.system(size: isCompact ? 18 : 22))
@@ -217,6 +226,7 @@ struct QuadCanvasView: View {
     let isCompact: Bool
     let canvasHeight: CGFloat
     let ratioBounds: GeometryEngine.QuadRatioBounds
+    let threeColumnBounds: GeometryEngine.ThreeColumnRatioBounds
     let selectedSlot: SlotRole?
     let appliesLiveToWindows: Bool
     @ObservedObject var draftStore: SplitDraftStore
@@ -234,6 +244,7 @@ struct QuadCanvasView: View {
         isCompact: Bool,
         canvasHeight: CGFloat? = nil,
         ratioBounds: GeometryEngine.QuadRatioBounds = .unconstrained,
+        threeColumnBounds: GeometryEngine.ThreeColumnRatioBounds = .unconstrained,
         selectedSlot: SlotRole? = nil,
         appliesLiveToWindows: Bool = true,
         draftStore: SplitDraftStore,
@@ -248,6 +259,7 @@ struct QuadCanvasView: View {
         self.isCompact = isCompact
         self.canvasHeight = canvasHeight ?? (isCompact ? 208 : 264)
         self.ratioBounds = ratioBounds
+        self.threeColumnBounds = threeColumnBounds
         self.selectedSlot = selectedSlot
         self.appliesLiveToWindows = appliesLiveToWindows
         self.draftStore = draftStore
@@ -259,7 +271,12 @@ struct QuadCanvasView: View {
 
     private var effectiveSplit: SplitConfiguration {
         let base = draftStore.draftSplit ?? preset.split
-        return preset.layoutMode == .quad2x2 ? ratioBounds.clamp(base) : base.clamped()
+        switch preset.layoutMode {
+        case .quad2x2, .twoColumns:
+            return ratioBounds.clamp(base)
+        case .threeColumns:
+            return threeColumnBounds.clamp(base)
+        }
     }
 
     var body: some View {
@@ -289,9 +306,7 @@ struct QuadCanvasView: View {
                 let scale = min(scaleX, scaleY)
 
                 let basePad: CGFloat = isCompact ? 8 : 10
-                let baseGap: CGFloat = preset.layoutMode == .quad2x2
-                    ? (isCompact ? 10 : 12)
-                    : (isCompact ? 8 : 10)
+                let baseGap: CGFloat = isCompact ? 10 : 12
                 let visualPad = min(max(basePad, CGFloat(activeSplit.outerPadding) * scale + basePad), min(w, h) * 0.14)
                 let visualGap = min(max(baseGap, CGFloat(activeSplit.gap) * scale + baseGap), min(w, h) * 0.16)
                 let innerRect = CGRect(
@@ -313,6 +328,7 @@ struct QuadCanvasView: View {
                     case .threeColumns:
                         columnsCanvasBody(
                             roles: [.left, .center, .right],
+                            activeSplit: activeSplit,
                             innerRect: innerRect,
                             visualGap: visualGap,
                             computedSlots: computedSlots
@@ -320,6 +336,7 @@ struct QuadCanvasView: View {
                     case .twoColumns:
                         columnsCanvasBody(
                             roles: [.left, .right],
+                            activeSplit: activeSplit,
                             innerRect: innerRect,
                             visualGap: visualGap,
                             computedSlots: computedSlots
@@ -526,36 +543,218 @@ struct QuadCanvasView: View {
         }
     }
 
-    // MARK: - 3-Column / 2-Column Preview Canvas
+    // MARK: - 3-Column / 2-Column Interactive Split Canvas
 
     @ViewBuilder
     private func columnsCanvasBody(
         roles: [SlotRole],
+        activeSplit: SplitConfiguration,
         innerRect: CGRect,
         visualGap: CGFloat,
         computedSlots: [SlotRole: CGRect]
     ) -> some View {
-        let count = CGFloat(max(roles.count, 1))
-        let totalGap = visualGap * CGFloat(max(roles.count - 1, 0))
-        let colW = max((innerRect.width - totalGap) / count, 10)
+        if roles.count == 2 {
+            let availW = max(innerRect.width - visualGap, 10)
+            let leftW = availW * CGFloat(activeSplit.horizontalRatio)
+            let rightW = max(availW - leftW, 0)
+            let dividerCenterX = innerRect.minX + leftW + visualGap / 2
 
-        ForEach(Array(roles.enumerated()), id: \.element) { idx, role in
-            let x = innerRect.minX + CGFloat(idx) * (colW + visualGap)
-            let frame = CGRect(x: x, y: innerRect.minY, width: colW, height: innerRect.height)
-            let app = preset.app(for: role)
-            let isRunning = app.map { runningBundleIDs.contains($0.bundleID) } ?? false
-            QuadSlotCardView(
-                role: role,
-                app: app,
-                isRunning: isRunning,
-                isCompact: isCompact,
-                isSelected: selectedSlot == role,
-                pixelRect: computedSlots[role] ?? .zero,
-                cardSize: frame.size,
-                onTap: onSlotTapped
-            )
-            .frame(width: frame.width, height: frame.height)
-            .offset(x: frame.minX, y: frame.minY)
+            let frames: [(SlotRole, CGRect)] = [
+                (.left, CGRect(x: innerRect.minX, y: innerRect.minY, width: leftW, height: innerRect.height)),
+                (.right, CGRect(x: innerRect.minX + leftW + visualGap, y: innerRect.minY, width: rightW, height: innerRect.height)),
+            ]
+
+            ForEach(frames, id: \.0) { role, frame in
+                let app = preset.app(for: role)
+                let isRunning = app.map { runningBundleIDs.contains($0.bundleID) } ?? false
+                QuadSlotCardView(
+                    role: role,
+                    app: app,
+                    isRunning: isRunning,
+                    isCompact: isCompact,
+                    isSelected: selectedSlot == role,
+                    pixelRect: computedSlots[role] ?? .zero,
+                    cardSize: frame.size,
+                    onTap: onSlotTapped
+                )
+                .frame(width: frame.width, height: frame.height)
+                .offset(x: frame.minX, y: frame.minY)
+            }
+
+            columnDividerControl(
+                index: 0,
+                centerX: dividerCenterX,
+                innerRect: innerRect,
+                visualGap: visualGap,
+                helpText: "拖拽可调整左右列宽，双击重置为 50%:50%",
+                accessibilityLabel: "两列宽度调节分割线"
+            ) { locationX in
+                let current = effectiveSplit
+                let raw = Double((locationX - innerRect.minX - visualGap / 2) / max(availW, 1))
+                let snapped = GeometryEngine.snapSplitRatio(
+                    raw,
+                    minBound: ratioBounds.minHorizontalRatio,
+                    maxBound: ratioBounds.maxHorizontalRatio,
+                    detentTarget: 0.5
+                )
+                var updated = current
+                updated.horizontalRatio = snapped
+                handleDraftDragUpdate(updated, current: current)
+            }
+        } else if roles.count == 3 {
+            let availW = max(innerRect.width - visualGap * 2, 15)
+            let leftW = availW * CGFloat(activeSplit.threeColumnFirstRatio)
+            let secondEdge = availW * CGFloat(activeSplit.threeColumnSecondRatio)
+            let centerW = max(secondEdge - leftW, 0)
+            let rightW = max(availW - leftW - centerW, 0)
+
+            let div0CenterX = innerRect.minX + leftW + visualGap / 2
+            let div1CenterX = innerRect.minX + leftW + visualGap + centerW + visualGap / 2
+
+            let frames: [(SlotRole, CGRect)] = [
+                (.left, CGRect(x: innerRect.minX, y: innerRect.minY, width: leftW, height: innerRect.height)),
+                (.center, CGRect(x: innerRect.minX + leftW + visualGap, y: innerRect.minY, width: centerW, height: innerRect.height)),
+                (.right, CGRect(x: innerRect.minX + leftW + visualGap + centerW + visualGap, y: innerRect.minY, width: rightW, height: innerRect.height)),
+            ]
+
+            ForEach(frames, id: \.0) { role, frame in
+                let app = preset.app(for: role)
+                let isRunning = app.map { runningBundleIDs.contains($0.bundleID) } ?? false
+                QuadSlotCardView(
+                    role: role,
+                    app: app,
+                    isRunning: isRunning,
+                    isCompact: isCompact,
+                    isSelected: selectedSlot == role,
+                    pixelRect: computedSlots[role] ?? .zero,
+                    cardSize: frame.size,
+                    onTap: onSlotTapped
+                )
+                .frame(width: frame.width, height: frame.height)
+                .offset(x: frame.minX, y: frame.minY)
+            }
+
+            columnDividerControl(
+                index: 0,
+                centerX: div0CenterX,
+                innerRect: innerRect,
+                visualGap: visualGap,
+                helpText: "拖拽可调整左列与中列宽度，双击重置为三列等宽",
+                accessibilityLabel: "左列与中列宽度调节分割线"
+            ) { locationX in
+                let current = effectiveSplit
+                let raw = Double((locationX - innerRect.minX - visualGap / 2) / max(availW, 1))
+                let fRange = threeColumnBounds.firstRange
+                let snapped = GeometryEngine.snapSplitRatio(
+                    raw,
+                    minBound: fRange.lowerBound,
+                    maxBound: fRange.upperBound,
+                    detentTarget: SplitConfiguration.defaultThreeColumnFirstRatio
+                )
+                let updated = threeColumnBounds.applyingFirst(snapped, to: current)
+                handleDraftDragUpdate(updated, current: current)
+            }
+
+            columnDividerControl(
+                index: 1,
+                centerX: div1CenterX,
+                innerRect: innerRect,
+                visualGap: visualGap,
+                helpText: "拖拽可调整中列与右列宽度，双击重置为三列等宽",
+                accessibilityLabel: "中列与右列宽度调节分割线"
+            ) { locationX in
+                let current = effectiveSplit
+                let raw = Double((locationX - innerRect.minX - visualGap * 1.5) / max(availW, 1))
+                let sRange = threeColumnBounds.secondRange
+                let snapped = GeometryEngine.snapSplitRatio(
+                    raw,
+                    minBound: sRange.lowerBound,
+                    maxBound: sRange.upperBound,
+                    detentTarget: SplitConfiguration.defaultThreeColumnSecondRatio
+                )
+                let updated = threeColumnBounds.applyingSecond(snapped, to: current)
+                handleDraftDragUpdate(updated, current: current)
+            }
         }
+    }
+
+    @ViewBuilder
+    private func columnDividerControl(
+        index: Int,
+        centerX: CGFloat,
+        innerRect: CGRect,
+        visualGap: CGFloat,
+        helpText: String,
+        accessibilityLabel: String,
+        onDragX: @escaping (CGFloat) -> Void
+    ) -> some View {
+        let isActive = dragState.isDraggingColumnDivider(index)
+        let hitW = max(visualGap + 4, 14)
+        let handleDiameter: CGFloat = isCompact ? 20 : 24
+        let handleHitSize: CGFloat = handleDiameter + 4
+        let centerY = innerRect.midY
+
+        let dragGesture = DragGesture(minimumDistance: 1, coordinateSpace: .named("quadCanvas"))
+            .onChanged { value in
+                dragState.beginDrag(.columnDivider(index))
+                onDragX(value.location.x)
+            }
+            .onEnded { _ in
+                finishDraftDrag()
+            }
+
+        // Full-height narrow gutter drag strip
+        Rectangle()
+            .fill(Color.clear)
+            .overlay(
+                Capsule()
+                    .fill(isActive ? Color.accentColor : Color(nsColor: .tertiaryLabelColor).opacity(0.65))
+                    .frame(width: isActive ? 3 : 2)
+                    .padding(.vertical, 6)
+            )
+            .frame(width: hitW, height: innerRect.height)
+            .contentShape(Rectangle())
+            .help(helpText)
+            .onTapGesture(count: 2) {
+                draftStore.clear()
+                onResetSplit()
+            }
+            .gesture(dragGesture)
+            .onHover { inside in
+                dragState.applyHoverCursor(.resizeLeftRight, inside: inside)
+            }
+            .offset(x: centerX - hitW / 2, y: innerRect.minY)
+
+        // Centered circular drag knob matching quad2x2 handle visual language
+        ZStack {
+            Circle()
+                .fill(isActive ? Color.accentColor : Color(nsColor: .windowBackgroundColor))
+                .frame(width: handleDiameter, height: handleDiameter)
+                .shadow(color: .black.opacity(0.20), radius: 3.5, y: 1)
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isActive ? Color.white.opacity(0.85) : Color.accentColor.opacity(0.85),
+                            lineWidth: 1.5
+                        )
+                )
+
+            Image(systemName: "arrow.left.and.right")
+                .font(.system(size: isCompact ? 8.5 : 10, weight: .bold))
+                .foregroundStyle(isActive ? Color.white : Color.accentColor)
+        }
+        .frame(width: handleHitSize, height: handleHitSize)
+        .contentShape(Circle())
+        .help(helpText)
+        .accessibilityLabel(accessibilityLabel)
+        .onTapGesture(count: 2) {
+            draftStore.clear()
+            onResetSplit()
+        }
+        .gesture(dragGesture)
+        .onHover { inside in
+            dragState.applyHoverCursor(.resizeLeftRight, inside: inside)
+        }
+        .offset(x: centerX - handleHitSize / 2, y: centerY - handleHitSize / 2)
     }
 }

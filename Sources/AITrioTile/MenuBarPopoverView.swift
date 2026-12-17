@@ -287,7 +287,8 @@ private struct PopoverSplitStatusRowView: View {
     var body: some View {
         let activeSplit = draftStore.draftSplit ?? committedSplit
         HStack(spacing: 6) {
-            if layoutMode == .quad2x2 {
+            switch layoutMode {
+            case .quad2x2:
                 let hPct = Int(round(activeSplit.horizontalRatio * 100))
                 let vPct = Int(round(activeSplit.verticalRatio * 100))
                 Text("左右 \(hPct)%:\(100 - hPct)%")
@@ -299,9 +300,14 @@ private struct PopoverSplitStatusRowView: View {
                 Text("上下 \(vPct)%:\(100 - vPct)%")
                     .font(.system(size: 11.5).monospacedDigit())
                     .foregroundStyle(.secondary)
-            } else {
-                let cols = layoutMode == .threeColumns ? 3 : 2
-                Text("\(cols) 列等宽 · 间距 \(Int(activeSplit.gap)) pt · 边距 \(Int(activeSplit.outerPadding)) pt")
+            case .twoColumns:
+                let hPct = Int(round(activeSplit.horizontalRatio * 100))
+                Text("左右 \(hPct)%:\(100 - hPct)%")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            case .threeColumns:
+                let pcts = activeSplit.threeColumnPercentages()
+                Text("三列 \(pcts.left)%:\(pcts.center)%:\(pcts.right)%")
                     .font(.system(size: 11.5).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -318,15 +324,13 @@ private struct PopoverSplitStatusRowView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
 
-            if layoutMode == .quad2x2 {
-                Button("重置 50%") {
-                    onReset(presetID)
-                }
-                .font(.system(size: 11))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(abs(activeSplit.horizontalRatio - 0.5) < 0.002 && abs(activeSplit.verticalRatio - 0.5) < 0.002)
+            Button(layoutMode == .threeColumns ? "重置等宽" : "重置 50%") {
+                onReset(presetID)
             }
+            .font(.system(size: 11))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(activeSplit.isDefaultRatio(for: layoutMode))
         }
     }
 }
@@ -338,6 +342,7 @@ private struct PopoverFineTuneControlsView: View {
     let layoutMode: LayoutMode
     let committedSplit: SplitConfiguration
     let bounds: GeometryEngine.QuadRatioBounds
+    let threeColumnBounds: GeometryEngine.ThreeColumnRatioBounds
     @ObservedObject var draftStore: SplitDraftStore
     var onLivePreviewSplit: (UUID, SplitConfiguration) -> Void
     var onCommitSplit: (UUID, SplitConfiguration) -> Void
@@ -371,9 +376,14 @@ private struct PopoverFineTuneControlsView: View {
         let current = activeSplit
         let hRange = bounds.minHorizontalRatio...max(bounds.maxHorizontalRatio, bounds.minHorizontalRatio + 0.001)
         let vRange = bounds.minVerticalRatio...max(bounds.maxVerticalRatio, bounds.minVerticalRatio + 0.001)
+        let fRange = threeColumnBounds.firstRange
+        let sRange = threeColumnBounds.secondRange
+        let safeFRange = fRange.lowerBound...max(fRange.upperBound, fRange.lowerBound + 0.001)
+        let safeSRange = sRange.lowerBound...max(sRange.upperBound, sRange.lowerBound + 0.001)
+        let threePcts = current.threeColumnPercentages()
 
         VStack(alignment: .leading, spacing: 7) {
-            if layoutMode == .quad2x2 {
+            if layoutMode == .quad2x2 || layoutMode == .twoColumns {
                 HStack(spacing: 8) {
                     Text("左右")
                         .font(.system(size: 11.5))
@@ -387,7 +397,8 @@ private struct PopoverFineTuneControlsView: View {
                                 s.horizontalRatio = GeometryEngine.snapSplitRatio(
                                     val,
                                     minBound: bounds.minHorizontalRatio,
-                                    maxBound: bounds.maxHorizontalRatio
+                                    maxBound: bounds.maxHorizontalRatio,
+                                    detentTarget: 0.5
                                 )
                                 handleSliderChange(s)
                             }
@@ -401,7 +412,9 @@ private struct PopoverFineTuneControlsView: View {
                         .font(.system(size: 11.5).monospacedDigit())
                         .frame(width: 36, alignment: .trailing)
                 }
+            }
 
+            if layoutMode == .quad2x2 {
                 HStack(spacing: 8) {
                     Text("上下")
                         .font(.system(size: 11.5))
@@ -415,7 +428,8 @@ private struct PopoverFineTuneControlsView: View {
                                 s.verticalRatio = GeometryEngine.snapSplitRatio(
                                     val,
                                     minBound: bounds.minVerticalRatio,
-                                    maxBound: bounds.maxVerticalRatio
+                                    maxBound: bounds.maxVerticalRatio,
+                                    detentTarget: 0.5
                                 )
                                 handleSliderChange(s)
                             }
@@ -428,6 +442,64 @@ private struct PopoverFineTuneControlsView: View {
                     Text("\(Int(round(current.verticalRatio * 100)))%")
                         .font(.system(size: 11.5).monospacedDigit())
                         .frame(width: 36, alignment: .trailing)
+                }
+            }
+
+            if layoutMode == .threeColumns {
+                HStack(spacing: 8) {
+                    Text("左/中")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.threeColumnFirstRatio },
+                            set: { val in
+                                let snapped = GeometryEngine.snapSplitRatio(
+                                    val,
+                                    minBound: fRange.lowerBound,
+                                    maxBound: fRange.upperBound,
+                                    detentTarget: SplitConfiguration.defaultThreeColumnFirstRatio
+                                )
+                                handleSliderChange(threeColumnBounds.applyingFirst(snapped, to: current))
+                            }
+                        ),
+                        in: safeFRange,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .controlSize(.small)
+                    .disabled(!threeColumnBounds.canAdjust)
+                    Text("左 \(threePcts.left)%")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .frame(width: 44, alignment: .trailing)
+                }
+
+                HStack(spacing: 8) {
+                    Text("中/右")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { current.threeColumnSecondRatio },
+                            set: { val in
+                                let snapped = GeometryEngine.snapSplitRatio(
+                                    val,
+                                    minBound: sRange.lowerBound,
+                                    maxBound: sRange.upperBound,
+                                    detentTarget: SplitConfiguration.defaultThreeColumnSecondRatio
+                                )
+                                handleSliderChange(threeColumnBounds.applyingSecond(snapped, to: current))
+                            }
+                        ),
+                        in: safeSRange,
+                        onEditingChanged: handleEditingChanged
+                    )
+                    .controlSize(.small)
+                    .disabled(!threeColumnBounds.canAdjust)
+                    Text("右 \(threePcts.right)%")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .frame(width: 44, alignment: .trailing)
                 }
             }
 
@@ -553,6 +625,8 @@ struct MenuBarPopoverView: View {
 
             presetPickerSection
 
+            primaryActionSection
+
             if coordinator.config.habitLearningEnabled,
                ui.editingSlot == nil,
                let recommendation = coordinator.currentRecommendation {
@@ -572,8 +646,6 @@ struct MenuBarPopoverView: View {
             }
 
             canvasSection
-
-            primaryActionSection
 
             quickTogglesSection
 
@@ -743,9 +815,18 @@ struct MenuBarPopoverView: View {
         let currentPreset = preset
         let targetRect = resolvedDisplay?.axVisibleRect ?? CGRect(x: 0, y: 0, width: 2560, height: 1440)
         let bounds = coordinator.ratioBounds(for: currentPreset)
-        let activeSplit = (coordinator.config.enforceMinSizeBounds && currentPreset.layoutMode == .quad2x2)
-            ? bounds.clamp(currentPreset.split)
-            : currentPreset.split.clamped()
+        let threeBounds = coordinator.threeColumnBounds(for: currentPreset)
+        let activeSplit: SplitConfiguration
+        if coordinator.config.enforceMinSizeBounds {
+            switch currentPreset.layoutMode {
+            case .quad2x2, .twoColumns:
+                activeSplit = bounds.clamp(currentPreset.split)
+            case .threeColumns:
+                activeSplit = threeBounds.clamp(currentPreset.split)
+            }
+        } else {
+            activeSplit = currentPreset.split.clamped()
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             QuadCanvasView(
@@ -755,6 +836,7 @@ struct MenuBarPopoverView: View {
                 isCompact: true,
                 canvasHeight: 208,
                 ratioBounds: bounds,
+                threeColumnBounds: threeBounds,
                 selectedSlot: ui.editingSlot,
                 draftStore: ui.draftStore,
                 onLivePreviewSplit: { updatedSplit in
@@ -807,6 +889,7 @@ struct MenuBarPopoverView: View {
                     layoutMode: currentPreset.layoutMode,
                     committedSplit: activeSplit,
                     bounds: bounds,
+                    threeColumnBounds: threeBounds,
                     draftStore: ui.draftStore,
                     onLivePreviewSplit: { presetID, updatedSplit in
                         coordinator.previewLiveSplit(updatedSplit, for: presetID)
